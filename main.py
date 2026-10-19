@@ -13,6 +13,7 @@ sys.path.insert(0, decky.DECKY_PLUGIN_DIR)
 import deck_tools  # noqa: E402
 
 HOME = decky.DECKY_USER_HOME
+OAUTH_TOKEN_FILE = f"{HOME}/.local/state/claude-deck/secrets/oauth_token"
 CLAUDE = os.path.join(HOME, ".local/bin/claude")
 STATE_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
 CHATS_DIR = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "chats")  # history of past chats, one file each
@@ -182,6 +183,14 @@ def _env():
         # sign_in blocks until the user finishes logging in (up to 15 min).
         "MCP_TOOL_TIMEOUT": "1000000",
     })
+    # Optional long-lived token from `claude setup-token`; survives the OAuth logouts that /login can't.
+    try:
+        with open(OAUTH_TOKEN_FILE) as f:
+            token = f.read().strip()
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    except OSError:
+        pass
     return env
 
 
