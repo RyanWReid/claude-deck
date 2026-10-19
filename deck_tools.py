@@ -400,6 +400,8 @@ class ChordWatcher:
             mlo, mhi = chord_masks(chord)
             down = bool(mlo or mhi) and (lo & mlo) == mlo and (hi & mhi) == mhi
             if down != (role in self.held):
+                if self.log:
+                    self.log(f"chord {role} {'down' if down else 'up'}")
                 if down:
                     self.held.add(role)
                     await self.on_down(role)

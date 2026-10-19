@@ -745,6 +745,8 @@ class Plugin:
             self.caption_up = False
             return
         if self.ptt_t0 or self.recorder.active or not await self.voice_available():
+            decky.logger.info("ptt ignored: t0=%s recorder=%s voice=%s", self.ptt_t0,
+                              self.recorder.active, await self.voice_available())
             return  # already listening, the on-screen mic is in use, or voice isn't installed
         self.ptt_role = role
         self.ptt_t0 = time.monotonic()
