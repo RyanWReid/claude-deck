@@ -194,6 +194,13 @@ def _env():
     return env
 
 
+def _transcript_exists(sid):
+    """True if Claude Code still has the transcript `--resume sid` would load (cwd is HOME)."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+    slug = re.sub(r"[^A-Za-z0-9]", "-", HOME)
+    return os.path.exists(os.path.join(base, "projects", slug, f"{sid}.jsonl"))
+
+
 def _ssl():
     """Decky's bundled Python has no CA bundle; use the system's."""
     import ssl
@@ -1017,6 +1024,12 @@ class Plugin:
                 "--name", "Steam Deck"]
         if self.model != "default":
             args += ["--model", self.model]
+        if self.session_id and not _transcript_exists(self.session_id):
+            # Claude Code prunes transcripts after cleanupPeriodDays (30 by default); resuming one
+            # that's gone makes the CLI exit on every message. Start a fresh session instead.
+            decky.logger.info(f"session {self.session_id} has no transcript; starting a new one")
+            self.session_id = None
+            self._save()
         if self.session_id:
             args += ["--resume", self.session_id]
         self.stopping = False
@@ -1080,9 +1093,15 @@ class Plugin:
             await err_task
             if self.proc is proc:
                 self.proc = None
+            err_text = stderr_tail.decode(errors="replace").strip()
+            if "No conversation found" in err_text:
+                self.session_id = None
+                self._save()
+            if err_text and proc.returncode:
+                decky.logger.error(f"claude exited {proc.returncode}: {err_text[-600:]}")
             for fut in self.ctrl.values():
                 if not fut.done():
-                    fut.set_exception(RuntimeError("Claude exited"))
+                    fut.set_exception(RuntimeError(_clip(err_text, 300) or "Claude exited"))
             for rid in list(self.asks):
                 self.asks.pop(rid)
                 await decky.emit("claude_ask_done", rid)
