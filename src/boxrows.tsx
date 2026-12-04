@@ -98,11 +98,19 @@ export function BoxJobsRow() {
 }
 
 /** Chats: opens the same chat history as the full-screen chat page. */
-export function ChatsRow({ open }: { open: () => void }) {
+export function ChatsRow({ open, onNew }: { open: () => void; onNew?: () => void }) {
   return (
-    <DialogButton className="cd-btn" style={{ ...row, justifyContent: "space-between", fontWeight: 600 }} onClick={open}>
-      <span>Chats</span>
-      <span style={{ color: v("dim") }}>›</span>
-    </DialogButton>
+    <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+      {onNew && (
+        <DialogButton className="cd-btn" style={{ ...row, justifyContent: "space-between", fontWeight: 600 }} onClick={onNew}>
+          <span>New chat</span>
+          <span style={{ color: v("dim") }}>+</span>
+        </DialogButton>
+      )}
+      <DialogButton className="cd-btn" style={{ ...row, justifyContent: "space-between", fontWeight: 600 }} onClick={open}>
+        <span>Chats</span>
+        <span style={{ color: v("dim") }}>›</span>
+      </DialogButton>
+    </Focusable>
   );
 }

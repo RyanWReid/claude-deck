@@ -278,3 +278,45 @@ export function UpdateRow() {
 export function pluginVersion() {
   return status?.plugin_version ?? null;
 }
+
+interface RepairItem { name: string; ok: boolean; fixed: boolean; note: string }
+interface RepairResult { ok: boolean; fixed: string[]; items: RepairItem[] }
+const repairCall = callable<[fix: boolean], RepairResult>("repair");
+
+/** Settings > Repair (job 973): checks everything Claude added to the Deck and puts back what is missing. */
+export function RepairRow() {
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<RepairResult | null>(null);
+  const run = async () => {
+    setBusy(true);
+    try {
+      setRes(await repairCall(true));
+    } catch (e) {
+      setRes({ ok: false, fixed: [], items: [{ name: "Repair", ok: false, fixed: false, note: String(e) }] });
+    }
+    setBusy(false);
+  };
+  const shown = res ? res.items.filter((i) => i.fixed || !i.ok) : [];
+  return (
+    <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+      <DialogButton className="cd-btn" style={{ ...ghostBtn, width: "100%", boxSizing: "border-box", padding: "0 14px" }} disabled={busy} onClick={run}>
+        <Icon name="shield" size={16} />
+        <span style={{ flex: 1, textAlign: "left" }}>{busy ? "Checking…" : "Repair"}</span>
+      </DialogButton>
+      {res && (
+        <div style={{ fontSize: "12px", lineHeight: 1.45, color: v("dim"), padding: "0 4px" }}>
+          {shown.length === 0 && <div>All {res.items.length} checks fine. Nothing to fix.</div>}
+          {shown.map((i) => (
+            <div key={i.name} style={{ display: "flex", gap: "6px", alignItems: "flex-start" }}>
+              <Icon name={i.ok ? "check" : "alert"} size={13} color={i.ok ? v("ok") : v("warn")} />
+              <span>
+                {i.name}: {i.ok ? "fixed" : "still broken"}
+                {i.note ? ` (${i.note})` : ""}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </Focusable>
+  );
+}

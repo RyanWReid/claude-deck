@@ -13,6 +13,7 @@ sys.path.insert(0, decky.DECKY_PLUGIN_DIR)
 import deck_tools  # noqa: E402
 import consent  # noqa: E402  (v2: spoken ask = yes, saves first)
 import tailnet  # noqa: E402  (v2: Tailscale status, Library toggle, proxy to the box)
+import repair  # noqa: E402  (job 973: Repair button + auto repair after a SteamOS/Decky update)
 
 HOME = decky.DECKY_USER_HOME
 OAUTH_TOKEN_FILE = f"{HOME}/.local/state/claude-deck/secrets/oauth_token"
@@ -105,6 +106,13 @@ def sync_skills(home=None, src=None):
 _AUTH_RE = re.compile(r"Failed to authenticate|OAuth (session|token)[^\n]*(expired|revoked|invalid)|"
                       r"authentication_failed|Not logged in|Please run /login|Invalid API key|invalid x-api-key", re.I)
 _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Start fresh (job 973, Ryan 2026-12-04 1:06 AM): said or typed, these start a clean chat; the old one stays in Chats.
+FRESH_RE = re.compile(r"^\W*(new chat|start (a )?fresh( chat)?|fresh start|start over|reset( the)?( chat)?)\W*$", re.I)
+REFUSE_RE = re.compile(r"^(I can't|I cannot|I'm not able to|I am not able to|I won't|Sorry, I can't)\b", re.I)
+HANG_S = 120      # a turn with no event for this long counts as stuck
+LOOP_REPEATS = 3  # the same step this many times in a row counts as a loop
+FRESH_BUTTON = "m:80:0"  # the A button, listened for only while "Start fresh?" is on the caption
+FRESH_OFFER_S = 10
 SIGNED_OUT_MSG = "You're signed out of Claude. Tap Sign in at the top, then send your message again."
 
 
@@ -344,6 +352,11 @@ class Plugin:
         except OSError as e:
             decky.logger.info("tailscale toggle not written: %s", e)
         self.ts_task = asyncio.create_task(self._ts_watch())
+        self.repair_task = asyncio.create_task(self._repair_after_update())
+        self.last_ev_t = time.monotonic()
+        self.offered_turn = None   # the turn the "Start fresh?" offer was made for (once per turn)
+        self.recent_steps = []
+        self.hang_task = asyncio.create_task(self._hang_watch())
         self.chords = deck_tools.ChordWatcher(self._ptt_down, self._ptt_up, decky.logger.info)
         self._bind_chords()
         self.chords.start()
@@ -357,6 +370,8 @@ class Plugin:
     async def _unload(self):
         await self.chords.stop()
         self.ts_task.cancel()
+        self.repair_task.cancel()
+        self.hang_task.cancel()
         await self.recorder.cancel()
         await self.speaker.stop()
         await self._kill()
@@ -392,7 +407,84 @@ class Plugin:
                        "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut}, f)
         os.replace(tmp, STATE_FILE)
 
+    async def repair(self, fix=True):
+        """Settings > Repair: check everything claude-deck adds to the Deck; with fix, put back what is missing."""
+        import steam_mcp  # the CEF bridge (aiohttp), loaded only when needed
+        res = await repair.run(bool(fix), steam_mcp.cdp_eval, sync_skills)
+        if fix:
+            repair.remember(self._versions(), res)
+        decky.logger.info("repair fix=%s ok=%s fixed=%s", fix, res["ok"], res["fixed"])
+        return res
+
+    def _versions(self):
+        return repair.versions(decky_version=str(getattr(decky, "DECKY_VERSION", "")))
+
+    async def _repair_after_update(self):
+        """After a SteamOS or Decky update, run Repair once by itself (Steam needs a moment after boot)."""
+        try:
+            now = self._versions()
+            if not repair.changed_since_last(now):
+                return
+            await asyncio.sleep(30)
+            res = await self.repair(True)
+            if res["fixed"]:
+                await self._push("info", "Repaired after an update: " + ", ".join(res["fixed"]))
+        except Exception as e:  # never let a repair problem stop the plugin
+            decky.logger.info("auto repair failed: %s", e)
+
+    async def start_fresh(self, why="asked"):
+        """New chat with only the core card (the old one stays in Chats), then re-check the box link."""
+        self.chords.bindings.pop("fresh", None)
+        await self.new_chat()
+        try:
+            st = await self._ts_status(check_box=True)
+            link = "box link ok" if (st or {}).get("box_ok") else "box not reachable, local mode"
+        except Exception as e:  # the check must not block a fresh start
+            link = f"box link not checked ({_clip(e, 80)})"
+        decky.logger.info("start fresh (%s): %s", why, link)
+        await self._push("info", f"New chat. {link[0].upper() + link[1:]}.")
+        await decky.emit("claude_ptt", {"phase": "fresh", "text": f"Fresh chat. {link[0].upper() + link[1:]}."})
+        return True
+
+    async def _offer_fresh(self, why):
+        """On an error, refusal, loop or hang: the caption asks "Start fresh?" and A says yes for a few seconds."""
+        turn = len(getattr(self, "turn_question", None) or [])
+        if self.offered_turn == turn:
+            return
+        self.offered_turn = turn
+        self.chords.bindings["fresh"] = FRESH_BUTTON
+        await decky.emit("claude_ptt", {"phase": "offer_fresh", "text": f"{why} Start fresh? Press A"})
+        await asyncio.sleep(FRESH_OFFER_S)
+        if self.chords.bindings.get("fresh") == FRESH_BUTTON:
+            self.chords.bindings.pop("fresh", None)
+
+    def _watch_entry(self, kind, text):
+        """What makes us offer a fresh start (called for every entry shown)."""
+        why = None
+        if kind == "user":
+            self.recent_steps = []
+        elif kind == "error":
+            why = "That failed."
+        elif kind == "assistant" and REFUSE_RE.search(text or ""):
+            why = "Claude said no."
+        elif kind == "tool":
+            self.recent_steps = (self.recent_steps + [text])[-LOOP_REPEATS:]
+            if len(self.recent_steps) == LOOP_REPEATS and len(set(self.recent_steps)) == 1:
+                why = "Looks stuck in a loop."
+        if why:
+            asyncio.create_task(self._offer_fresh(why))
+
+    async def _hang_watch(self):
+        while True:
+            await asyncio.sleep(10)
+            try:
+                if self.turn_active and time.monotonic() - self.last_ev_t > HANG_S:
+                    await self._offer_fresh("No answer for two minutes.")
+            except Exception as e:
+                decky.logger.info("hang watch: %s", e)
+
     async def _push(self, kind, text, **extra):
+        self._watch_entry(kind, text)
         entry = {"kind": kind, "text": text, "ts": time.time(), **extra}
         self.history.append(entry)
         del self.history[:-MAX_HISTORY]
@@ -422,6 +514,8 @@ class Plugin:
         prompt = (prompt or "").strip()
         if not prompt and not screenshot:
             return False
+        if prompt and not screenshot and FRESH_RE.match(prompt):
+            return await self.start_fresh("spoken" if spoken else "typed")
         await self._game_thread(context)
         shown = prompt or "What's on my screen?"
         self.turn_question = (getattr(self, "turn_question", None) or [])[-3:] + [shown]
@@ -938,6 +1032,9 @@ class Plugin:
 
     # --- hold-to-talk from anywhere ------------------------------------------------
     async def _ptt_down(self, role="ask"):
+        if role == "fresh":  # A while "Start fresh?" is on the caption
+            await self.start_fresh("A on the caption")
+            return
         pend = self.pending
         if role == "ask" and pend and pend["kind"] == "announce":
             if not pend["fut"].done():
@@ -1449,6 +1546,7 @@ class Plugin:
 
     async def _handle(self, ev):
         """Translate one stream-json event into UI entries."""
+        self.last_ev_t = time.monotonic()
         t = ev.get("type")
         if ev.get("session_id"):
             self.session_id = ev["session_id"]

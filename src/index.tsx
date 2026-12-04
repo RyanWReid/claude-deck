@@ -34,7 +34,7 @@ import { CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "rea
 import { Ask, AskCard, ghostBtn, primaryBtn } from "./asks";
 import { Icon, IconName, toolIcon } from "./icons";
 import { Markdown } from "./markdown";
-import { SetupCard, SignInBanner, UpdateRow, onAuthEvent, pluginVersion } from "./setup";
+import { RepairRow, SetupCard, SignInBanner, UpdateRow, onAuthEvent, pluginVersion } from "./setup";
 import { SignInCard, installSignInBridge, pendingSignIns, qrDataUrl } from "./signin";
 import { TailscaleRow, installTailscale, useTailscaleOn } from "./tailscale";
 import { BoxJobsRow, ChatsRow, NeedsRow, installGlance, setGlance } from "./boxrows";
@@ -356,6 +356,11 @@ async function lookAndAsk() {
     micTarget = null;
     await startMic();
   }
+}
+
+/** New chat from the panel (job 973): same as saying "start fresh"; the backend also re-checks the box link. */
+async function startFresh() {
+  await send("start fresh", {}, null, false);
 }
 
 async function startOver() {
@@ -1091,7 +1096,7 @@ function ChatPage() {
 
 // --- hold-to-talk caption over games ------------------------------------------------------------
 
-type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | "thinking" | "answer" | "error" | "hint" | "consent";
+type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | "thinking" | "answer" | "error" | "hint" | "consent" | "offer";
 let ptt: PttPhase = "idle";
 let pttQuestion = "";
 let pttError = "";
@@ -1130,6 +1135,14 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
   } else if (ev.phase === "consent_done") {
     pttError = ev.text || "";
     pttSet("thinking");
+  } else if (ev.phase === "offer_fresh") {
+    // job 973: after an error, refusal, loop or hang the caption offers a clean chat; A = yes (backend listens)
+    pttError = ev.text || "Start fresh? Press A";
+    pttSet("offer", 10000);
+  } else if (ev.phase === "fresh") {
+    getState().then((st) => (applyState(st), (streaming = ""), (asks = []), notify()));
+    pttError = ev.text || "Fresh chat.";
+    pttSet("hint", 3500);
   } else if (ev.phase === "error") {
     pttError = ev.text || "Something went wrong";
     pttSet("error", 6000);
@@ -1240,6 +1253,12 @@ function Caption() {
           {ptt === "transcribing" && <div style={{ color: v("dim"), fontSize: "15px" }}>Got it…</div>}
           {ptt === "error" && <div style={{ color: v("warn"), fontSize: "15px" }}>{pttError}</div>}
           {ptt === "hint" && <div style={{ color: v("dim"), fontSize: "15px" }}>{pttError}</div>}
+          {ptt === "offer" && (
+            <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
+              <Icon name="pencil" size={16} />
+              {pttError}
+            </div>
+          )}
           {ptt === "consent" && (
             <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
               <Icon name="shield" size={16} />
@@ -1724,10 +1743,18 @@ function Panel() {
                 {stepCount} {stepCount === 1 ? "step" : "steps"} taken
               </div>
             )}
-            <DialogButton className="cd-btn" style={{ ...ghostBtn, ...wide, justifyContent: "center", padding: "0 16px" }} onClick={openChat}>
-              Open full chat
-              <Icon name="chevronRight" size={15} />
-            </DialogButton>
+            <Focusable style={{ display: "flex", gap: "8px" }}>
+              <DialogButton className="cd-btn" style={{ ...ghostBtn, flex: 1, minWidth: 0, justifyContent: "center", padding: "0 12px" }} onClick={openChat}>
+                Open full chat
+                <Icon name="chevronRight" size={15} />
+              </DialogButton>
+              {said && (
+                <DialogButton className="cd-btn" style={{ ...ghostBtn, flex: 1, minWidth: 0, justifyContent: "center", padding: "0 12px" }} onClick={startFresh}>
+                  <Icon name="pencil" size={15} />
+                  New chat
+                </DialogButton>
+              )}
+            </Focusable>
           </Stack>
 
           {/* v2 order (spec section 7, Ryan OK 2026-12-04): last answer, Needs you, jobs, chats, Tailscale, settings */}
@@ -1740,7 +1767,7 @@ function Panel() {
 
       <PanelSection>
         <Stack gap={10}>
-          <ChatsRow open={showChats} />
+          <ChatsRow open={showChats} onNew={startFresh} />
           <TailscaleRow where="bottom" />
         </Stack>
       </PanelSection>
@@ -1822,6 +1849,7 @@ function Panel() {
         </PanelSectionRow>
         <Stack gap={8} style={{ padding: "10px 0 4px" }}>
           <UpdateRow />
+          <RepairRow />
           <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <DialogButton className="cd-btn" style={{ ...ghostBtn, ...wide, padding: "0 14px" }} onClick={continueOnPhone}>
               <Icon name="phone" size={16} />
