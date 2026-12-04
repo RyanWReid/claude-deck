@@ -99,6 +99,45 @@ def ytdlp(fix, home=None, fetch=None):
     return [{"name": "yt-dlp (save videos and songs)", "ok": ok, "fixed": fixed, "note": note if not ok else ""}]
 
 
+FFMPEG = "~/.local/bin/ffmpeg"
+FFMPEG_URL = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+
+
+def ffmpeg(fix, home=None, fetch=None, system=None):
+    """Saving a YouTube video needs ffmpeg (YouTube serves picture and sound apart; job 974). SteamOS may have none:
+    then put yt-dlp's own static build (ffmpeg + ffprobe, ~65 MB download) in ~/.local/bin. system: a system ffmpeg
+    path or None (default: look on PATH and /usr/bin)."""
+    import tarfile
+    if system is None:
+        system = shutil.which("ffmpeg") or (os.access("/usr/bin/ffmpeg", os.X_OK) and "/usr/bin/ffmpeg") or ""
+    p = x(FFMPEG, home)
+    name = "ffmpeg (save whole videos)"
+    if system and not system.startswith(os.path.dirname(p)):
+        return [{"name": name, "ok": True, "fixed": False, "note": "SteamOS has its own: " + system}]
+    ok, fixed, note = os.path.isfile(p) and os.access(p, os.X_OK) and os.path.getsize(p) > 1_000_000, False, ""
+    if not ok and fix:
+        tmp = p + ".tar.xz.part"
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            (fetch or _fetch)(FFMPEG_URL, tmp)
+            with tarfile.open(tmp) as t:
+                for m in t.getmembers():
+                    base = os.path.basename(m.name)
+                    if m.isfile() and base in ("ffmpeg", "ffprobe") and os.path.basename(os.path.dirname(m.name)) == "bin":
+                        dst = os.path.join(os.path.dirname(p), base)
+                        with t.extractfile(m) as src, open(dst + ".part", "wb") as out:
+                            shutil.copyfileobj(src, out)
+                        os.chmod(dst + ".part", 0o755)
+                        os.replace(dst + ".part", dst)
+            ok, fixed = os.path.isfile(p) and os.path.getsize(p) > 1_000_000, True
+        except Exception as e:  # offline: say so, the rest of Repair still runs
+            note = "download failed: %s" % e
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    return [{"name": name, "ok": ok, "fixed": fixed, "note": note if not ok else ""}]
+
+
 def _fetch(url, dst):
     import urllib.request
     with urllib.request.urlopen(url, timeout=60) as r, open(dst, "wb") as f:
@@ -240,7 +279,7 @@ async def steam(fix, cdp_eval, home=None, force_art=False):
 
 async def run(fix, cdp_eval, sync, home=None, force_art=False, fetch=None):
     """The whole Repair. Files first (the tiles point at them), then Steam."""
-    items = files(fix, home) + ytdlp(fix, home, fetch) + spotify_flags(fix, home) + skills(fix, sync, home) + await steam(fix, cdp_eval, home, force_art)
+    items = files(fix, home) + ytdlp(fix, home, fetch) + ffmpeg(fix, home, fetch) + spotify_flags(fix, home) + skills(fix, sync, home) + await steam(fix, cdp_eval, home, force_art)
     return {"ok": all(i["ok"] for i in items), "fixed": [i["name"] for i in items if i["fixed"]], "items": items}
 
 

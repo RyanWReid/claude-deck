@@ -8,6 +8,7 @@ Pure functions here are unit-tested on the box (tests/test_deck_apps.py); the St
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -238,18 +239,30 @@ YTDLP = os.path.expanduser("~/.local/bin/yt-dlp")
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
 
 
-def save_cmd(url, audio, home=None, ytdlp=YTDLP):
-    """yt-dlp command: songs -> ~/Music as m4a (audio only), videos -> ~/Videos as mp4 (<=1080p). Pure, tested."""
+def save_cmd(url, audio, home=None, ytdlp=YTDLP, ffmpeg=None):
+    """yt-dlp command: songs -> ~/Music as m4a (audio only), videos -> ~/Videos as mp4 (<=1080p). Pure, tested.
+    ffmpeg: is an ffmpeg binary on PATH (None = look). Without it (SteamOS may ship none, job 974) yt-dlp can't convert
+    or merge, so it takes formats that need neither: the site's own m4a audio, and a single-file mp4."""
     if not re.match(r"^https?://", url or ""):
         raise ValueError("give a full http(s) link")
     home = home or os.path.expanduser("~")
+    local = os.path.join(home, ".local", "bin", "ffmpeg")  # Repair's static build (job 974)
+    if ffmpeg is None:
+        ffmpeg = local if os.access(local, os.X_OK) else bool(shutil.which("ffmpeg"))
     out = os.path.join(home, "Music" if audio else "Videos")
     cmd = [ytdlp, "--no-playlist", "--restrict-filenames", "-P", out, "-o", "%(title).80s.%(ext)s",
            "--print", "after_move:filepath"]
-    if audio:
+    if isinstance(ffmpeg, str):
+        cmd += ["--ffmpeg-location", ffmpeg]
+    if audio and ffmpeg:
         cmd += ["-x", "--audio-format", "m4a"]
+    elif audio:
+        cmd += ["-f", "ba[ext=m4a]/ba"]
+    elif ffmpeg:
+        cmd += ["-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b",
+                "--merge-output-format", "mp4"]  # H.264 first: plays everywhere on the Deck (job 974)
     else:
-        cmd += ["-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4"]
+        cmd += ["-f", "b[height<=1080][ext=mp4]/b[ext=mp4]/b"]
     return cmd + [url]
 
 
@@ -259,5 +272,8 @@ def save_media(url, audio=False, run=subprocess.run, timeout=900):
     r = run(save_cmd(url, audio), capture_output=True, text=True, timeout=timeout)
     files = [ln for ln in (r.stdout or "").splitlines() if ln.startswith("/")]
     if r.returncode or not files:
-        return {"error": ((r.stderr or r.stdout or "").strip().splitlines() or ["yt-dlp failed"])[-1][:300]}
+        err = ((r.stderr or r.stdout or "").strip().splitlines() or ["yt-dlp failed"])[-1][:300]
+        if not audio and "format is not available" in err:
+            err += " (whole videos need ffmpeg: Settings > Repair installs it)"
+        return {"error": err}
     return {"saved": files[-1], "folder": "Music" if audio else "Videos"}

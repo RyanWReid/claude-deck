@@ -101,6 +101,31 @@ def main():
     yi = [i for i in r["items"] if i["name"].startswith("yt-dlp")][0]
     ok("offline: yt-dlp item says why, the rest still repaired", not yi["ok"] and "no network" in yi["note"]
        and all(i["ok"] for i in r["items"] if not i["name"].startswith("yt-dlp")))
+    # job 974: ffmpeg for whole YouTube videos, only when SteamOS has none
+    import io
+    import tarfile
+
+    def fake_tar(url, dst):
+        got.append(url)
+        with tarfile.open(dst, "w:xz") as t:
+            for n in ("ffmpeg-x/bin/ffmpeg", "ffmpeg-x/bin/ffprobe", "ffmpeg-x/doc/ffmpeg"):
+                data = b"f" * 1_100_000
+                ti = tarfile.TarInfo(n)
+                ti.size = len(data)
+                t.addfile(ti, io.BytesIO(data))
+    home5 = tempfile.mkdtemp()
+    ok("ffmpeg: system one counts, nothing fetched", repair.ffmpeg(True, home5, fake_tar, system="/usr/bin/ffmpeg")[0]["ok"]
+       and not os.path.exists(os.path.join(home5, ".local/bin/ffmpeg")))
+    ok("ffmpeg missing: found", not repair.ffmpeg(False, home5, fake_tar, system="")[0]["ok"])
+    got.clear()
+    fi = repair.ffmpeg(True, home5, fake_tar, system="")[0]
+    b = os.path.join(home5, ".local/bin")
+    ok("ffmpeg: static build fetched, ffmpeg + ffprobe only, executable, no leftovers",
+       fi["ok"] and fi["fixed"] and got == [repair.FFMPEG_URL] and sorted(os.listdir(b)) == ["ffmpeg", "ffprobe"]
+       and os.access(os.path.join(b, "ffmpeg"), os.X_OK))
+    ok("ffmpeg: second run fixes nothing", repair.ffmpeg(True, home5, fake_tar, system="")[0]["fixed"] is False)
+    fo = repair.ffmpeg(True, tempfile.mkdtemp(), offline, system="")[0]
+    ok("ffmpeg offline: says why", not fo["ok"] and "no network" in fo["note"])
     print(f"{sum(PASS)}/{len(PASS)} passed")
     sys.exit(0 if all(PASS) else 1)
 
