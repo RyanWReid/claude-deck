@@ -436,6 +436,7 @@ class Plugin:
         """New chat with only the core card (the old one stays in Chats), then re-check the box link."""
         self.chords.bindings.pop("fresh", None)
         await self.new_chat()
+        self.asks = {}  # cards from the old chat (its question, its OK) go with it
         try:
             st = await self._ts_status(check_box=True)
             link = "box link ok" if (st or {}).get("box_ok") else "box not reachable, local mode"
@@ -514,7 +515,7 @@ class Plugin:
         prompt = (prompt or "").strip()
         if not prompt and not screenshot:
             return False
-        if prompt and not screenshot and FRESH_RE.match(prompt):
+        if prompt and FRESH_RE.match(prompt):  # hold-to-talk attaches a screenshot; the words still win
             return await self.start_fresh("spoken" if spoken else "typed")
         await self._game_thread(context)
         shown = prompt or "What's on my screen?"

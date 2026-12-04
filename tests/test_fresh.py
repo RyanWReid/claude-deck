@@ -69,8 +69,10 @@ async def run():
 
     p = plugin()
     EMITS.clear()
-    r = await p.send("start fresh", {}, None, True)
-    ok("spoken 'start fresh': returns True, Claude killed, new session", r and p.killed == 1 and p.session_id is None)
+    p.asks = {"r1": {"kind": "question"}}
+    r = await p.send("Start fresh.", {}, "/tmp/ptt-shot.png", True)
+    ok("spoken 'Start fresh.' with the hold-to-talk screenshot: returns True, Claude killed, new session, old cards gone",
+       r and p.killed == 1 and p.session_id is None and p.asks == {})
     ok("old chat kept in Chats", os.path.isfile(os.path.join(main.CHATS_DIR, "s-old.json")) and "s-old" in p.chats)
     ok("clean chat holds only the notice", [e["kind"] for e in p.history] == ["info"])
     ok("box link re-checked and said", "Box link ok" in p.history[0]["text"]
