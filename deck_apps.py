@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 ALIASES = {  # spoken word -> what to look for (first that exists wins)
     "browser": ["brave", "firefox"], "web": ["brave", "firefox"], "internet": ["brave", "firefox"],
@@ -197,7 +198,7 @@ ACTIONS = {"play": "Play", "pause": "Pause", "toggle": "PlayPause", "next": "Nex
            "stop": "Stop"}
 
 
-def music(action, player="", uri="", run=subprocess.run):
+def music(action, player="", uri="", run=subprocess.run, sleep=time.sleep):
     action = (action or "status").lower()
     names = players(run=run)
     if action == "status":
@@ -222,5 +223,11 @@ def music(action, player="", uri="", run=subprocess.run):
         busctl("call", target, MPRIS_PATH, PLAYER_IF, ACTIONS[action], run=run)
     else:
         return {"ok": False, "error": f"Unknown action {action}. Use status, {', '.join(ACTIONS)}, open_uri."}
+    want = {"play": "Playing", "pause": "Paused", "stop": "Stopped"}.get(action)
     after = player_status(target, run=run)
+    for _ in range(15):  # Spotify reports the new state ~1-3 s late (real Deck, 2026-12-04)
+        if not want or after["status"] == want:
+            break
+        sleep(0.2)
+        after = player_status(target, run=run)
     return {"ok": True, "action": action, **after}
