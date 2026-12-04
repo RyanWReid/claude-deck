@@ -17,6 +17,7 @@ export interface TsState {
   host: string;
   box_ok?: boolean | null;
   toggle?: string;
+  shortcut?: number;
   error?: string;
 }
 
@@ -45,30 +46,15 @@ function useTs() {
 }
 
 const SHORTCUT_KEY = "claude-deck:tailscale-appid";
-const SHORTCUT_TYPE = 1073741824; // k_EAppType_Shortcut
+const rememberShortcut = callable<[appid: number], boolean>("tailscale_shortcut");
+let adding = false;
 
-/** Find an existing "Tailscale" shortcut that runs our toggle (so a wiped localStorage never adds a second one). */
-function findShortcut(exe: string): number | null {
-  try {
-    const apps: any[] = (window as any).collectionStore?.localGamesCollection?.allApps ?? [];
-    for (const a of apps) {
-      if (a?.app_type === SHORTCUT_TYPE && a?.display_name === "Tailscale") return a.appid;
-    }
-  } catch (e) {
-    console.warn("Claude: couldn't list shortcuts", e);
-  }
-  void exe;
-  return null;
-}
-
-/** Add the Library entry once. Ryan deleting it later is respected: we never add it again. */
-async function ensureShortcut(exe: string) {
-  if (localStorage.getItem(SHORTCUT_KEY)) return;
-  const found = findShortcut(exe);
-  if (found) {
-    localStorage.setItem(SHORTCUT_KEY, String(found));
-    return;
-  }
+/** Add the Library entry once. The backend's state file remembers it (localStorage is a second guard), so
+ *  Ryan deleting it later is respected: it's never added again. */
+async function ensureShortcut(s: TsState) {
+  const exe = s.toggle;
+  if (!exe || s.shortcut || adding || localStorage.getItem(SHORTCUT_KEY)) return;
+  adding = true;
   const quoted = `"${exe}"`;
   const dir = `"${exe.slice(0, exe.lastIndexOf("/"))}"`;
   try {
@@ -80,6 +66,7 @@ async function ensureShortcut(exe: string) {
     SteamClient.Apps.SetShortcutStartDir(appId, dir);
     SteamClient.Apps.SetShortcutLaunchOptions(appId, "");
     localStorage.setItem(SHORTCUT_KEY, String(appId));
+    await rememberShortcut(appId);
   } catch (e) {
     console.warn("Claude: couldn't add the Tailscale shortcut", e);
   }
@@ -93,7 +80,7 @@ export function installTailscale(): () => void {
     tailscaleStatus()
       .then((s) => {
         setTailscale(s);
-        if (alive && s.toggle && s.state !== "Missing") ensureShortcut(s.toggle);
+        if (alive && s.state !== "Missing") ensureShortcut(s);
       })
       .catch(() => tries > 0 && setTimeout(() => first(tries - 1), 2000));
   first(5);
@@ -122,7 +109,9 @@ export function TailscaleRow() {
       ? "Scan the code with your phone and sign in"
       : s.state === "Gone"
         ? "Tailscale isn't running"
-        : "";
+        : s.state === "Hung"
+          ? "It stopped answering. Restarting it usually fixes this."
+          : "";
   const qr = login && s.auth_url ? qrDataUrl(s.auth_url) : null;
   const act = async () => {
     setBusy(true);
@@ -136,7 +125,7 @@ export function TailscaleRow() {
     }
     setBusy(false);
   };
-  const btn = on ? "Disconnect" : login ? (s.auth_url ? "New sign-in code" : "Get sign-in code") : "Connect";
+  const btn = on ? "Disconnect" : login ? (s.auth_url ? "New sign-in code" : "Get sign-in code") : s.state === "Hung" ? "Restart Tailscale" : "Connect";
   return (
     <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%", boxSizing: "border-box", padding: "10px 12px", borderRadius: v("r"), background: v("surface") }}>
       <div style={{ display: "flex", alignItems: "center", gap: "10px", minHeight: "24px" }}>

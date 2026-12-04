@@ -357,6 +357,9 @@ class Plugin:
         self.recorder = deck_tools.Recorder()
         self.ts = {}               # v2: last Tailscale status (tailnet.parse_status + box_ok)
         self.proc_proxy = False    # v2: the Claude process was started with tailscaled's proxy
+        self.proxy_stale = False   # v2: Tailscale changed since; restart Claude before the next message
+        self.ensure_lock = asyncio.Lock()
+        self.ts_shortcut = 0
         self._load()
         try:
             tailnet.write_toggle(HOME)  # what the "Tailscale" entry in the Library runs
@@ -397,6 +400,7 @@ class Plugin:
             self.chats = data.get("chats", {})
             self.chat_meta = data.get("chat_meta", {})
             self.game_threads = data.get("game_threads", True)
+            self.ts_shortcut = int(data.get("ts_shortcut") or 0)  # v2: Library entry added once (appid)
         except (OSError, ValueError):
             pass
 
@@ -407,7 +411,7 @@ class Plugin:
                        "mode": self.mode, "model": self.model, "theme": self.theme,
                        "voice": self.voice, "ptt": self.ptt,
                        "dictate": self.dictate, "chats": self.chats, "chat_meta": self.chat_meta,
-                       "game_threads": self.game_threads}, f)
+                       "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut}, f)
         os.replace(tmp, STATE_FILE)
 
     async def _push(self, kind, text, **extra):
@@ -818,6 +822,7 @@ class Plugin:
         rc, out, err = await self._ts_run("status", "--json")
         st = tailnet.parse_status(out or err, rc)
         st["toggle"] = tailnet.paths(HOME)["toggle"]  # the Library entry runs this
+        st["shortcut"] = self.ts_shortcut
         if check_box:
             st["box_ok"] = await asyncio.get_running_loop().run_in_executor(
                 None, tailnet.box_reachable, BOX, st, _ssl())
@@ -830,11 +835,11 @@ class Plugin:
         old, self.ts = self.ts, st
         if (old.get("state"), old.get("box_ok"), old.get("auth_url")) != (st["state"], st.get("box_ok"), st["auth_url"]):
             await decky.emit("claude_tailscale", st)
-        # A Claude started before Tailscale came up can't reach the box (or the reverse): restart it
-        # between turns; the next message resumes the same chat.
-        if self._alive() and not self.running and bool(tailnet.proxy_env(st)) != self.proc_proxy:
-            decky.logger.info("tailscale %s: restarting Claude for the proxy change", st["state"])
-            await self._kill()
+        # A Claude started before Tailscale came up can't reach the box (or the reverse): mark it, and
+        # _ensure restarts it before the next message when it's idle (same chat, resumed). Only settled
+        # states count: a hung or starting tailscaled must not flip the proxy back and forth.
+        if st["state"] in tailnet.SETTLED and self._alive():
+            self.proxy_stale = bool(tailnet.proxy_env(st)) != self.proc_proxy
 
     async def _ts_watch(self):
         """Watch the Library toggle's event file; refresh the status every 30 s for the panel."""
@@ -848,8 +853,14 @@ class Plugin:
                 m = os.path.getmtime(ev) if os.path.exists(ev) else 0
                 if m != seen:
                     seen = m
+                    try:
+                        with open(ev) as f:
+                            restarted = bool(json.load(f).get("restarted"))
+                    except (OSError, ValueError):
+                        restarted = False
                     st = await self._ts_status(check_box=True)
-                    await decky.emit("claude_ptt", {"phase": "hint", "text": tailnet.caption(st, st.get("box_ok")), "ms": 4000})
+                    await decky.emit("claude_ptt", {"phase": "hint", "ms": 4000,
+                                                    "text": tailnet.caption(st, st.get("box_ok"), restarted)})
                 elif n % 20 == 0:
                     await self._ts_status(check_box=False)
             except asyncio.CancelledError:
@@ -860,13 +871,45 @@ class Plugin:
     async def tailscale_status(self):
         return await self._ts_status(check_box=True)
 
+    async def tailscale_shortcut(self, appid):
+        """The frontend added the Library entry: remember it so it's never added twice (or re-added after a delete)."""
+        self.ts_shortcut = int(appid or 0)
+        self._save()
+        return True
+
     async def tailscale_set(self, up):
         """Connect or disconnect (the panel button: Ryan's own tap)."""
         await self._cmd("systemctl", "--user", "start", "tailscaled.service", timeout=10)
-        rc, out, err = await self._ts_run("up", "--timeout=15s", timeout=20) if up else await self._ts_run("down")
+        if self.ts.get("state") == "Hung" or (await self._ts_status(check_box=False))["state"] == "Hung":
+            # tailscaled stuck (status hangs): restart it, then wait for it to answer again
+            await self._cmd("systemctl", "--user", "restart", "tailscaled.service", timeout=15)
+            for _ in range(20):
+                await asyncio.sleep(0.5)
+                if (await self._ts_status(check_box=False))["state"] not in ("Hung", "Gone"):
+                    break
+            if self.ts.get("state") == "Running":  # the restart was the fix
+                return await self._ts_status(check_box=True)
+            up = True
+        if not up:
+            rc, out, err = await self._ts_run("down", timeout=10)
+            st = await self._ts_status(check_box=True)
+            if rc not in (0, 124):
+                st["error"] = _clip((err or out).strip(), 200)
+            return st
+        # Bare `up`: any flag trips "mention all non-default flags" (the Deck has Hostname set). It blocks while
+        # signed out, so run it in the background and answer as soon as there's a sign-in link or a connection.
+        task = asyncio.create_task(self._ts_run("up", timeout=60))
+        st = self.ts
+        for _ in range(15):
+            await asyncio.sleep(1)
+            st = await self._ts_status(check_box=False)
+            if st["state"] == "Running" or (st["state"] == "NeedsLogin" and st["auth_url"]) or task.done():
+                break
         st = await self._ts_status(check_box=True)
-        if rc not in (0, 124) and st["state"] != "NeedsLogin":
-            st["error"] = _clip((err or out).strip(), 200)
+        if task.done():
+            rc, out, err = task.result()
+            if rc not in (0, 124) and st["state"] not in ("Running", "NeedsLogin"):
+                st["error"] = _clip((err or out).strip(), 200)
         return st
 
     async def list_jobs(self):
@@ -1173,7 +1216,18 @@ class Plugin:
             self.ctrl.pop(rid, None)
 
     async def _ensure(self):
-        """Start the long-lived Claude process if it isn't running."""
+        """Start the long-lived Claude process if it isn't running (one caller at a time: no double spawn)."""
+        async with self.ensure_lock:
+            if (self._alive() and self.proxy_stale and self.ready is not None and self.ready.done()
+                    and not self.turn_active and not self.inflight and not self.remote_url and not self.asks):
+                decky.logger.info("tailscale changed: restarting Claude for the proxy (chat resumes)")
+                await self._kill()
+                if self.proc is not None and self.proc.returncode is None:
+                    await self.proc.wait()
+            self.proxy_stale = False
+            await self._ensure_locked()
+
+    async def _ensure_locked(self):
         if self._alive():
             await self.ready
             return
@@ -1200,7 +1254,11 @@ class Plugin:
         self.spoken.clear()
         self.remote_url = None
         # v2: userspace Tailscale -> the box MCP goes through tailscaled's proxy (Anthropic stays direct)
-        st = await self._ts_status(check_box=False)
+        try:
+            st = await self._ts_status(check_box=False)
+        except Exception as e:  # noqa: BLE001  (Tailscale trouble never stops Claude from starting)
+            decky.logger.info("tailscale status failed: %s", _clip(e, 160))
+            st = {}
         proxy = tailnet.proxy_env(st)
         self.proc_proxy = bool(proxy)
         self.proc = await asyncio.create_subprocess_exec(

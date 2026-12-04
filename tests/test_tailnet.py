@@ -76,7 +76,7 @@ FAKE_TS = """#!/bin/sh
 # fake userspace tailscale: answers status from $FAKE_STATE, logs up/down
 echo "$*" >> "$HOME/ts-calls.log"
 case "$*" in
-  *"status --json"*) cat "$HOME/state.json" ;;
+  *"status --json"*) [ -f "$HOME/hang" ] && exec sleep 10; cat "$HOME/state.json" ;;
   *" up "*|*" up") echo up >> "$HOME/ts-did.log" ;;
   *" down"*) echo down >> "$HOME/ts-did.log" ;;
 esac
@@ -96,13 +96,15 @@ def _fake_home(state_json):
     os.makedirs(binp)
     sc = os.path.join(binp, "systemctl")
     with open(sc, "w") as f:
-        f.write("#!/bin/sh\necho \"$*\" >> \"$HOME/systemctl.log\"\n")
+        f.write("#!/bin/sh\necho \"$*\" >> \"$HOME/systemctl.log\"\ncase \"$*\" in *restart*) rm -f \"$HOME/hang\" ;; esac\n")
     os.chmod(sc, 0o755)
     return home, binp
 
 
-def _run_toggle(state_json):
+def _run_toggle(state_json, hang=False):
     home, binp = _fake_home(state_json)
+    if hang:
+        open(os.path.join(home, "hang"), "w").close()
     script = tailnet.write_toggle(home)
     assert os.access(script, os.X_OK), script
     r = subprocess.run(["/bin/sh", script], env={"HOME": home, "PATH": binp + ":/usr/bin:/bin"},
@@ -123,6 +125,28 @@ def test_toggle_disconnects_when_running():
     r, did, ev, started = _run_toggle(running_json())
     assert r.returncode == 0, r.stderr
     assert did == ["down"] and ev["did"] == "down" and ev["t"] > 0, (did, ev)
+
+
+def test_toggle_restarts_a_hung_tailscaled_and_leaves_it_on():
+    """Ryan 2026-12-04 12:15 AM: Tailscale had hung since Nov 30 and a restart fixed it -> the tile restarts it."""
+    t0 = time.time()
+    r, did, ev, started = _run_toggle(running_json(), hang=True)
+    took = time.time() - t0
+    assert r.returncode == 0, r.stderr
+    assert ev["did"] == "restart" and ev["restarted"] == 1 and did == [], (ev, did)
+    assert took < 12, f"status timeout should cut the hang at 5 s, took {took:.1f}s"
+
+
+def test_toggle_up_is_bare():
+    """`up` with any flag fails on the Deck ('mention all non-default flags': Hostname is set)."""
+    assert "$TS up >" in tailnet.TOGGLE and "up --" not in tailnet.TOGGLE
+    assert "unset LD_LIBRARY_PATH LD_PRELOAD" in tailnet.TOGGLE
+
+
+def test_hung_status_is_its_own_state():
+    st = tailnet.parse_status("timed out", 124)
+    assert st["state"] == "Hung" and st["label"] == "Not answering" and "Hung" not in tailnet.SETTLED
+    assert tailnet.caption(st).startswith("Tailscale isn't answering")
 
 
 def test_write_toggle_is_idempotent():
@@ -147,31 +171,50 @@ def test_plugin_watch_emits_caption_and_restarts_claude_for_proxy():
 
     async def run():
         p = P()
-        p.ts, p.proc_proxy, p.running, p.proc = {}, False, False, None
-        killed = []
+        p.ts, p.proc_proxy, p.proxy_stale, p.running, p.proc, p.ts_shortcut = {}, False, False, False, None, 0
+        p.ensure_lock, p.turn_active, p.inflight, p.remote_url, p.asks = asyncio.Lock(), False, 0, None, {}
+        p.ready = asyncio.get_running_loop().create_future()
+        p.ready.set_result(True)
+        killed, spawned = [], []
 
         async def fake_kill():
             killed.append(1)
+
+        async def fake_spawn():
+            spawned.append(1)
         p._kill = fake_kill
+        p._ensure_locked = fake_spawn
         p._alive = lambda: True
         task = asyncio.create_task(p._ts_watch())
         await asyncio.sleep(0.2)
+        # a hung status must not mark the proxy stale
+        await p._ts_changed(tailnet.parse_status("", 124))
+        hung_stale = p.proxy_stale
         with open(os.path.join(home, "state.json"), "w") as f:
             f.write(running_json())
         os.makedirs(os.path.dirname(tailnet.paths(home)["event"]), exist_ok=True)
         with open(tailnet.paths(home)["event"], "w") as f:
-            f.write('{"did":"up","t":1}')
+            f.write('{"did":"restart","restarted":1,"t":1}')
         for _ in range(40):
             await asyncio.sleep(0.1)
             if any(n == "claude_ptt" for n, _ in EMITS):
                 break
         task.cancel()
-        return p, killed
-    p, killed = asyncio.run(run())
+        stale = p.proxy_stale
+        p.turn_active = True          # mid-turn: never restarted
+        await p._ensure()
+        busy_kills = len(killed)
+        p.proxy_stale, p.turn_active = True, False
+        await p._ensure()             # idle, before the next message: restarted once
+        return p, killed, busy_kills, stale, hung_stale, spawned
+    p, killed, busy_kills, stale, hung_stale, spawned = asyncio.run(run())
     hints = [a for n, a in EMITS if n == "claude_ptt"]
-    assert hints and hints[-1]["text"] == "Tailscale: connected · box not answering", hints
+    assert hints and hints[-1]["text"] == "Tailscale was stuck, restarted it. Connected · box not answering", hints
     assert any(n == "claude_tailscale" and a["state"] == "Running" for n, a in EMITS), EMITS
-    assert killed == [1], "an idle Claude started without the proxy is restarted once"
+    assert hung_stale is False, "a hung status never flips the proxy"
+    assert stale is True, "Tailscale coming up marks the Claude started without the proxy"
+    assert busy_kills == 0, "a turn in progress is never killed"
+    assert killed == [1] and len(spawned) == 2 and p.proxy_stale is False, (killed, spawned)
     assert p.ts["state"] == "Running"
 
 

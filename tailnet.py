@@ -19,6 +19,9 @@ PROXY = "http://127.0.0.1:1055"
 # Claude's own traffic never depends on tailscaled; everything else (the box, web fetches) may use it.
 NO_PROXY = ".anthropic.com,.claude.ai,.claude.com,anthropic.com,claude.ai,localhost,127.0.0.1,::1"
 
+# States that mean something; Hung / Gone / Starting / NoState never flip the proxy on their own.
+SETTLED = ("Running", "Stopped", "NeedsLogin", "NeedsMachineAuth")
+
 LABELS = {
     "Running": "Connected",
     "Stopped": "Off",
@@ -28,6 +31,7 @@ LABELS = {
     "NoState": "Starting",
     "Gone": "Not running",
     "Missing": "Not installed",
+    "Hung": "Not answering",
 }
 
 
@@ -55,6 +59,8 @@ def parse_status(text, rc=0):
     """`tailscale status --json` output -> the few things the panel and caption show."""
     if rc == 127:
         return _empty("Missing")
+    if rc == 124:  # `status` hung: tailscaled is stuck (Ryan's Deck, Nov 30 to Dec 4); a restart fixes it
+        return _empty("Hung")
     try:
         d = json.loads(text or "")
     except ValueError:
@@ -74,12 +80,14 @@ def parse_status(text, rc=0):
     }
 
 
-def caption(st, box=None):
+def caption(st, box=None, restarted=False):
     """One line for the over-game caption after the Library toggle runs."""
     s = st.get("state")
     if s == "Running":
         tail = {True: " · box reachable", False: " · box not answering"}.get(box, "")
-        return "Tailscale: connected" + tail
+        return ("Tailscale was stuck, restarted it. Connected" if restarted else "Tailscale: connected") + tail
+    if s == "Hung":
+        return "Tailscale isn't answering. Run the Tailscale entry again to restart it."
     if s == "NeedsLogin":
         return "Tailscale: needs sign-in. Open Claude in the side menu for the QR code."
     return "Tailscale: " + st.get("label", str(s)).lower()
@@ -114,18 +122,30 @@ def box_reachable(box_url, st, ctx=None, timeout=5):
 
 TOGGLE = """#!/bin/sh
 # Claude Deck: Tailscale on/off from the Steam Library (written by the Claude plugin; safe to delete).
+unset LD_LIBRARY_PATH LD_PRELOAD  # Steam's runtime libraries can break plain binaries
 TS="$HOME/.local/bin/tailscale --socket=$HOME/.local/share/tailscale/tailscaled.sock"
 EVENT="$HOME/.cache/claude-deck/tailscale-event.json"
 mkdir -p "$(dirname "$EVENT")"
+st() { timeout 5 $TS status --json 2>/dev/null; }
+restart() { systemctl --user restart tailscaled.service 2>/dev/null; restarted=1; }
+wait_up() { out=""; i=0; while [ $i -lt 20 ]; do out=$(st) && [ -n "$out" ] && return 0; sleep 0.5; i=$((i+1)); done; return 1; }
+restarted=0
 systemctl --user start tailscaled.service 2>/dev/null
-i=0; while [ $i -lt 10 ] && ! $TS status --json >/dev/null 2>&1; do sleep 0.5; i=$((i+1)); done
-state=$($TS status --json 2>/dev/null | sed -n 's/.*"BackendState": *"\\([A-Za-z]*\\)".*/\\1/p' | head -n1)
-if [ "$state" = "Running" ]; then
-  $TS down; did=down
+out=$(st)
+# A status that hangs means tailscaled is stuck (Ryan's Deck, Nov 30 to Dec 4): restart it.
+if [ $? -eq 124 ]; then restart; fi
+[ -n "$out" ] || wait_up
+state=$(printf '%s' "$out" | sed -n 's/.*"BackendState": *"\\([A-Za-z]*\\)".*/\\1/p' | head -n1)
+if [ "$restarted" = 1 ] && [ "$state" = "Running" ]; then
+  did=restart  # the restart was the fix; don't turn it off again
+elif [ "$state" = "Running" ]; then
+  timeout 10 $TS down >/dev/null 2>&1; [ $? -eq 124 ] && restart; did=down
 else
-  $TS up --timeout=15s >/dev/null 2>&1; did=up
+  timeout 15 $TS up >/dev/null 2>&1
+  if [ $? -eq 124 ] && [ "$restarted" = 0 ] && [ "$state" != "NeedsLogin" ]; then restart; wait_up; timeout 15 $TS up >/dev/null 2>&1; fi
+  did=up
 fi
-printf '{"did":"%s","t":%s}\\n' "$did" "$(date +%s)" > "$EVENT.tmp" && mv "$EVENT.tmp" "$EVENT"
+printf '{"did":"%s","restarted":%s,"t":%s}\\n' "$did" "$restarted" "$(date +%s)" > "$EVENT.tmp" && mv "$EVENT.tmp" "$EVENT"
 """
 
 
