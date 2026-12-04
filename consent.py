@@ -62,7 +62,13 @@ def destructive(tool, ti):
     return tool == "mcp__steam__restore_backup"
 
 
+BOX_WRITES = {"mcp__box__" + n for n in ("start_job", "message_job", "job_action", "answer_need", "lab_decide",
+                                         "lab_schedule", "save_idea", "add_to_calendar", "calendar_set", "save_memory")}
+
+
 def is_change(tool, ti):
+    if tool.startswith("mcp__box__"):
+        return tool in BOX_WRITES  # the box keeps its own gate rules on top (plans, posting words)
     if tool == "Bash":
         return not READ_ONLY_BASH.search(ti.get("command", ""))
     if tool == "mcp__steam__steam_js":

@@ -73,6 +73,13 @@ def test_destructive_needs_spoken_yes():
         assert c.decide("mcp__steam__restore_backup", {"file": "/x.tar.gz"}, SPOKEN, d)[0] == "confirm"
 
 
+def test_box_reads_free_box_writes_announced_when_spoken():
+    with tempfile.TemporaryDirectory() as d:
+        assert c.decide("mcp__box__needs_list", {}, SPOKEN, d)[0] is None
+        assert c.decide("mcp__box__start_job", {"title": "x", "brief": "y", "said": "z"}, SPOKEN, d)[0] == "announce"
+        assert c.decide("mcp__box__start_job", {"title": "x"}, TYPED, d)[0] is None  # typed: the card decides
+
+
 def test_yes_words():
     assert c.is_yes("Yes.") and c.is_yes("yeah do it") and c.is_yes("Okay")
     assert not c.is_yes("no") and not c.is_yes("wait, not that") and not c.is_yes("")
