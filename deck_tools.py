@@ -121,8 +121,28 @@ class Recorder:
         if proc is None or proc.returncode is not None:
             return False
         proc.terminate()
-        await proc.wait()
+        await reap(proc)
         return True
+
+
+async def reap(proc, timeout=2.0, group=False):
+    """Wait for a process we asked to stop, but never forever: a stuck child must not freeze the
+    event loop that also reads the controller (v2: the Oct 18 'chords stop working' suspect)."""
+    import signal
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+    except asyncio.TimeoutError:
+        try:
+            if group:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), 1.0)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def transcribe(wav):
@@ -231,7 +251,7 @@ class Speaker:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        await proc.wait()
+        await reap(proc, group=True)
         return True
 
 
@@ -301,33 +321,84 @@ class ChordWatcher:
 
     `bindings` maps a role ("ask", "dictate") to a chord name; callbacks get the role."""
 
-    def __init__(self, on_down, on_up, log=None):
+    # v2 watchdogs (job 967). The controller streams reports many times a second while awake, so a
+    # silent file handle means it went stale (suspend/resume, Steam restart): reopen it. A jump between
+    # wall time and monotonic time means the Deck slept: reopen and release anything "held".
+    SILENCE_S = 2.0
+    SLEEP_JUMP_S = 5.0
+    CALLBACK_CAP_S = 90.0   # longest a down/up handler may run (transcription included)
+
+    def __init__(self, on_down, on_up, log=None, finder=None, opener=None):
         self.on_down, self.on_up, self.log = on_down, on_up, log
+        self.finder = finder or find_controller
+        self.opener = opener or (lambda p: os.open(p, os.O_RDONLY | os.O_NONBLOCK))
         self.bindings = {}
         self.held = set()
         self.task = None
+        self.dispatcher = None
+        self.events = None
         self.words = (0, 0)  # latest (low, high) button words
         self.capturing = False
+        self.dropped = 0          # reports that were not button reports (wrong mode/format)
+        self.reopens = 0
+        self._drop_logged = time.monotonic()
 
     def start(self):
         if not self.task:
+            self.events = asyncio.Queue()
+            self.dispatcher = asyncio.create_task(self._dispatch())
             self.task = asyncio.create_task(self._run())
 
     async def stop(self):
-        if self.task:
-            self.task.cancel()
-            self.task = None
+        for t in (self.task, self.dispatcher):
+            if t:
+                t.cancel()
+        self.task = self.dispatcher = None
+
+    async def _guarded(self, kind, role):
+        fn = self.on_down if kind == "down" else self.on_up
+        try:
+            await asyncio.wait_for(fn(role), self.CALLBACK_CAP_S)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            if self.log:
+                self.log(f"chord {role} {kind}: handler took over {self.CALLBACK_CAP_S:.0f}s, dropped")
+        except Exception as e:
+            if self.log:
+                self.log(f"chord {role} {kind}: handler failed: {e!r}")
+
+    async def _dispatch(self):
+        """Start each handler as its own task, in press order, OFF the reader. A slow or stuck handler
+        (speech that won't stop, a long transcription) can no longer stop the controller from being
+        read, and a release is seen while the press handler is still waiting out the tap window
+        (before v2 the reader awaited the press handler, so a quick tap was never seen as a tap)."""
+        while True:
+            kind, role = await self.events.get()
+            asyncio.create_task(self._guarded(kind, role))
+            await asyncio.sleep(0)  # let it reach its first await before the next event starts
+
+    def _emit(self, kind, role):
+        if self.events is not None:
+            self.events.put_nowait((kind, role))
+
+    def _release_all(self):
+        for role in list(self.held):
+            self.held.discard(role)
+            self._emit("up", role)
 
     async def _run(self):
         loop = asyncio.get_running_loop()
         while True:
-            path = find_controller()
+            path = self.finder()
             fd = None
+            pause = 3
             try:
                 if not path:
                     raise OSError("controller not found")
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                fd = self.opener(path)
                 q = asyncio.Queue(maxsize=8)
+                skew = time.time() - time.monotonic()
 
                 def readable():
                     try:
@@ -344,7 +415,15 @@ class ChordWatcher:
                 loop.add_reader(fd, readable)
                 try:
                     while True:
-                        data = await q.get()
+                        try:
+                            data = await asyncio.wait_for(q.get(), self.SILENCE_S)
+                        except asyncio.TimeoutError:
+                            pause = 0.5
+                            raise OSError(f"no controller reports for {self.SILENCE_S:.0f}s")
+                        now_skew = time.time() - time.monotonic()
+                        if abs(now_skew - skew) > self.SLEEP_JUMP_S:
+                            pause = 0.5
+                            raise OSError("resumed from sleep")
                         if isinstance(data, Exception):
                             raise data
                         await self._report(data)
@@ -352,23 +431,25 @@ class ChordWatcher:
                     loop.remove_reader(fd)
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # unplugged, suspended, permissions: try again shortly
-                if self.log:
-                    self.log(f"chord watcher: {e}")
-                for role in list(self.held):
-                    self.held.discard(role)
-                    await self.on_up(role)
-                await asyncio.sleep(3)
+            except Exception as e:  # unplugged, suspended, stale handle, permissions: try again shortly
+                self.reopens += 1
+                if self.log and (pause >= 3 or self.reopens <= 3 or self.reopens % 100 == 0):
+                    self.log(f"chord watcher: {e} (reopen #{self.reopens})")
+                self._release_all()
+                await asyncio.sleep(pause)
             finally:
                 if fd is not None:
-                    os.close(fd)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     async def capture(self, timeout=10.0, hold=1.0):
         """Wait for the user to hold a new button combination; returns its 'm:lo:hi' spec or None."""
         self.capturing = True
         for role in list(self.held):  # release anything bound so it doesn't fire meanwhile
             self.held.discard(role)
-            await self.on_up(role)
+            self._emit("up", role)
         try:
             base_lo, base_hi = self.words
             deadline = time.monotonic() + timeout
@@ -391,6 +472,10 @@ class ChordWatcher:
 
     async def _report(self, d):
         if len(d) < 16 or d[0] != 0x01 or d[2] != 0x09:
+            self.dropped += 1
+            if self.log and time.monotonic() - self._drop_logged > 60:
+                self._drop_logged = time.monotonic()
+                self.log(f"chord watcher: {self.dropped} non-button reports so far (type 0x{d[2] if len(d) > 2 else 0:02x})")
             return
         lo, hi = int.from_bytes(d[8:12], "little"), int.from_bytes(d[12:16], "little")
         self.words = (lo, hi)
@@ -404,10 +489,9 @@ class ChordWatcher:
                     self.log(f"chord {role} {'down' if down else 'up'}")
                 if down:
                     self.held.add(role)
-                    await self.on_down(role)
                 else:
                     self.held.discard(role)
-                    await self.on_up(role)
+                self._emit("down" if down else "up", role)
 
 
 # --- status ---------------------------------------------------------------------------

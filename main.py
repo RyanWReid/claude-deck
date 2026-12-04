@@ -11,6 +11,7 @@ import decky
 
 sys.path.insert(0, decky.DECKY_PLUGIN_DIR)
 import deck_tools  # noqa: E402
+import consent  # noqa: E402  (v2: spoken ask = yes, saves first)
 
 HOME = decky.DECKY_USER_HOME
 OAUTH_TOKEN_FILE = f"{HOME}/.local/state/claude-deck/secrets/oauth_token"
@@ -123,6 +124,27 @@ def _clip(s, n):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+_WHY = [  # v2: Claude's exit text -> one plain sentence for the caption (first match wins)
+    (_AUTH_RE, SIGNED_OUT_MSG),
+    (re.compile(r"ENOSPC|No space left", re.I), "Claude didn't start: the Deck's disk is full."),
+    (re.compile(r"ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|getaddrinfo|network|offline", re.I),
+     "Claude didn't start: no internet."),
+    (re.compile(r"No conversation found", re.I), "That chat was gone, so I started a new one. Ask again."),
+    (re.compile(r"rate.?limit|usage limit|overloaded|529", re.I), "Claude is busy or over its limit right now. Try again in a minute."),
+]
+
+
+def why_exited(text, code=None):
+    """A sentence Ryan can act on, from what the CLI printed before it exited."""
+    text = (text or "").strip()
+    for rx, msg in _WHY:
+        if rx.search(text):
+            return msg
+    if text:
+        return "Claude stopped: " + _clip(text.splitlines()[-1], 200)
+    return f"Claude stopped without saying why (exit code {code}). It's in the Decky log."
+
+
 STEP_LABELS = {
     "mcp__steam__list_games": "Looked through your library", "mcp__steam__game_info": "Checked game details",
     "mcp__steam__running_games": "Checked what's running", "mcp__steam__get_performance": "Read performance settings",
@@ -210,6 +232,11 @@ def _ssl():
     return ssl.create_default_context()
 
 
+def _hook_out(decision, reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "permissionDecision": decision, "permissionDecisionReason": reason}}
+
+
 def deck_policy(inp):
     """PreToolUse hook: hard denies and forced approval cards. {} means no opinion."""
     tool = inp.get("tool_name", "")
@@ -262,6 +289,9 @@ class Plugin:
         self.inflight = 0  # user messages written and not yet taken into a turn
         self.turn_active = False
         self.turn_spoken = False
+        self.turn_t0 = time.time()   # v2: when the current turn started (saves-first looks for backups since)
+        self.last_heard = ""         # v2: the last spoken question (consent needs >= 2 real words)
+        self.pending = None          # v2: {"kind": "announce"|"confirm", "fut": Future} while a change waits on Ryan
         self.stopping = False
         self.running = False
         self.session_id = None
@@ -385,10 +415,12 @@ class Plugin:
                          "parent_tool_use_id": None, "session_id": ""})
             self.inflight += 1
             self.spoken.append(bool(spoken))
+            if spoken:
+                self.last_heard = prompt
             await self._set_running(True)
         except Exception as e:
             decky.logger.exception("send failed")
-            await self._push("error", f"Couldn't reach Claude: {_clip(e, 400)}")
+            await self._push("error", _clip(e, 400) if "Claude" in str(e) else f"Couldn't reach Claude: {_clip(e, 400)}")
         return True
 
     def _with_context(self, prompt, context):
@@ -745,7 +777,15 @@ class Plugin:
 
     # --- hold-to-talk from anywhere ------------------------------------------------
     async def _ptt_down(self, role="ask"):
-        if role == "ask" and (self.caption_up or self.speaker.active) and not self.ptt_t0:
+        pend = self.pending
+        if role == "ask" and pend and pend["kind"] == "announce":
+            if not pend["fut"].done():
+                pend["fut"].set_result(False)  # a tap during "Doing: ..." cancels the change
+            return
+        confirming = role == "ask" and pend and pend["kind"] == "confirm"
+        if confirming:
+            await self.stop_speaking()  # he's answering the read-back: record, don't dismiss
+        elif role == "ask" and (self.caption_up or self.speaker.active) and not self.ptt_t0:
             # Pressing again while an answer is up dismisses it; press once more to ask again.
             await self.stop_speaking()
             await decky.emit("claude_ptt", {"phase": "dismiss"})
@@ -782,10 +822,12 @@ class Plugin:
             return
         held, self.ptt_t0 = time.monotonic() - self.ptt_t0, 0
         if held < TAP_SECONDS:
-            # Too short to be a question: treat it like a dismiss.
+            # Too short to be a question. Nothing was up to dismiss (that case returns in _ptt_down),
+            # so say how it works instead of doing nothing (v2: the log had many 120-150 ms taps).
             await self.recorder.cancel()
             await self.stop_speaking()
-            await decky.emit("claude_ptt", {"phase": "dismiss"})
+            decky.logger.info("ptt tap (%.2fs): hint shown", held)
+            await decky.emit("claude_ptt", {"phase": "hint", "text": "Hold the buttons while you talk, then let go."})
             return
         await decky.emit("claude_ptt", {"phase": "transcribing"})
         try:
@@ -798,6 +840,10 @@ class Plugin:
             return
         if role == "dictate":  # the frontend types it into whatever has focus
             await decky.emit("claude_ptt", {"phase": "dictated", "text": text})
+            return
+        pend = self.pending
+        if pend and pend["kind"] == "confirm" and not pend["fut"].done():
+            pend["fut"].set_result(consent.is_yes(text))  # the answer to the read-back, not a new question
             return
         # The frontend adds Deck context and sends it, so it lands in the chat like any message.
         await decky.emit("claude_ptt", {"phase": "heard", "text": text, "shot": self.ptt_shot})
@@ -1046,7 +1092,10 @@ class Plugin:
         try:
             self.info = await self._control({"subtype": "initialize", "hooks": {"PreToolUse": [
                 {"matcher": "Bash", "hookCallbackIds": ["deck_policy"]},
-                {"matcher": "mcp__steam__steam_js", "hookCallbackIds": ["deck_policy"]}]}}, timeout=60) or {}
+                {"matcher": "mcp__steam__steam_js", "hookCallbackIds": ["deck_policy"]},
+                # v2: consent + saves-first also cover settings tools, restores and file edits
+                {"matcher": "mcp__steam__set_.*|mcp__steam__restore_backup|mcp__steam__launch_game|Write|Edit|MultiEdit",
+                 "hookCallbackIds": ["deck_policy"]}]}}, timeout=60) or {}
             self.ready.set_result(True)
         except Exception as e:
             self.ready.set_exception(e)
@@ -1083,6 +1132,8 @@ class Plugin:
                 try:
                     ev = json.loads(line)
                 except ValueError:
+                    # v2: plain text on stdout is usually the CLI explaining why it is about to exit
+                    stderr_tail = (stderr_tail + line)[-2000:]
                     continue
                 try:
                     await self._dispatch(ev)
@@ -1097,17 +1148,17 @@ class Plugin:
             if "No conversation found" in err_text:
                 self.session_id = None
                 self._save()
-            if err_text and proc.returncode:
-                decky.logger.error(f"claude exited {proc.returncode}: {err_text[-600:]}")
+            if not self.stopping:  # v2: always log why, even with no stderr (Nov 27: 8 silent "Claude exited")
+                decky.logger.error(f"claude exited {proc.returncode}: {err_text[-600:] or '(no output)'}")
             for fut in self.ctrl.values():
                 if not fut.done():
-                    fut.set_exception(RuntimeError(_clip(err_text, 300) or "Claude exited"))
+                    fut.set_exception(RuntimeError(why_exited(err_text, proc.returncode)))
             for rid in list(self.asks):
                 self.asks.pop(rid)
                 await decky.emit("claude_ask_done", rid)
             if (self.inflight or self.turn_active) and not self.stopping:
-                msg = stderr_tail.decode(errors="replace").strip() or f"Claude exited with code {proc.returncode}"
-                if _AUTH_RE.search(msg):
+                msg = why_exited(err_text, proc.returncode)
+                if _AUTH_RE.search(err_text):
                     await self._signed_out()
                     msg = SIGNED_OUT_MSG
                 await self._push("error", _clip(msg, 600))
@@ -1148,11 +1199,54 @@ class Plugin:
         else:
             await self._handle(ev)
 
+    # --- v2 consent: a spoken ask is Ryan's yes for that Deck change (Ryan 2026-12-03 11:43 PM) -----------
+    async def _policy(self, inp):
+        """Hard denies first (deck_policy), then consent.py: saves-first, announce-then-run, spoken confirm."""
+        base = deck_policy(inp)
+        if (base.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
+            return base
+        turn = {"spoken": self.turn_spoken, "heard": self.last_heard, "t0": self.turn_t0}
+        decision, reason, how = consent.decide(inp.get("tool_name", ""), inp.get("tool_input") or {}, turn)
+        if decision == "deny":
+            return _hook_out("deny", reason)
+        if decision == "announce":
+            ok = await self._wait_on_ryan("announce", f"Heard: “{_clip(self.last_heard, 80)}”. Doing: {how}. Tap to cancel.",
+                                          consent.ANNOUNCE_S)
+            return _hook_out("allow", reason) if ok else _hook_out("deny", "Ryan cancelled it with a tap.")
+        if decision == "confirm":
+            ok = await self._wait_on_ryan("confirm", f"{how}. Hold and say yes to do it.", consent.CONFIRM_S, speak=True)
+            return _hook_out("allow", "Ryan said yes to the read-back.") if ok else \
+                _hook_out("deny", "Ryan didn't say yes to the read-back, so nothing was changed.")
+        return base
+
+    async def _wait_on_ryan(self, kind, text, seconds, speak=False):
+        """Show (and maybe say) `text` on the caption, then wait. announce: True unless he taps the chord.
+        confirm: True only if he holds the chord and says yes; silence or anything else is a no."""
+        fut = asyncio.get_running_loop().create_future()
+        self.pending = {"kind": kind, "fut": fut}
+        decky.logger.info("consent %s: %s", kind, text)
+        await decky.emit("claude_ptt", {"phase": "consent", "text": text})
+        if speak and self.speaker.available():
+            asyncio.create_task(self.speaker.say(text))
+        try:
+            end = time.monotonic() + seconds
+            while not fut.done():
+                busy = self.ptt_t0 or self.recorder.active  # he's answering: don't time out mid-sentence
+                if time.monotonic() > end and not busy:
+                    break
+                await asyncio.sleep(0.1)
+            ok = fut.result() if fut.done() else (kind == "announce")
+        finally:
+            self.pending = None
+        decky.logger.info("consent %s -> %s", kind, "go" if ok else "stopped")
+        await decky.emit("claude_ptt", {"phase": "consent_done", "text": "Doing it." if ok else "Stopped. Nothing changed."})
+        return ok
+
     async def _on_request(self, rid, req):
         sub = req.get("subtype")
         if sub == "hook_callback":
             try:
-                self._respond(rid, deck_policy(req.get("input") or {}))
+                self._respond(rid, await self._policy(req.get("input") or {}))
             except Exception:
                 decky.logger.exception("deck policy failed")
                 self._respond(rid, {})
@@ -1204,7 +1298,10 @@ class Plugin:
             # into one echo), so nothing we've written is still waiting.
             self.inflight = 0
             self.turn_active = True
+            if not self.turn_spoken and not any(self.spoken):
+                self.last_heard = ""
             self.turn_spoken |= any(self.spoken)
+            self.turn_t0 = time.time()
             self.spoken.clear()
             await self._set_running(True)
             if self.voice == "always" or (self.voice == "voice" and self.turn_spoken):

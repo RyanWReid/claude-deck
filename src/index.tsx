@@ -1087,7 +1087,7 @@ function ChatPage() {
 
 // --- hold-to-talk caption over games ------------------------------------------------------------
 
-type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | "thinking" | "answer" | "error";
+type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | "thinking" | "answer" | "error" | "hint" | "consent";
 let ptt: PttPhase = "idle";
 let pttQuestion = "";
 let pttError = "";
@@ -1116,9 +1116,19 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null }) {
     pttSet(ok ? "typed" : "error", ok ? 1800 : 3500);
   } else if (ev.phase === "transcribing") pttSet("transcribing");
   else if (ev.phase === "idle" || ev.phase === "dismiss") pttSet("idle");
-  else if (ev.phase === "error") {
+  else if (ev.phase === "hint") {
+    pttError = ev.text || "Hold the buttons while you talk.";
+    pttSet("hint", 1800);
+  } else if (ev.phase === "consent") {
+    // v2: a Deck change waiting on Ryan (announce: tap to cancel; confirm: hold and say yes)
+    pttError = ev.text || "";
+    pttSet("consent");
+  } else if (ev.phase === "consent_done") {
+    pttError = ev.text || "";
+    pttSet("thinking");
+  } else if (ev.phase === "error") {
     pttError = ev.text || "Something went wrong";
-    pttSet("error", 4000);
+    pttSet("error", 6000);
   } else if (ev.phase === "heard" && ev.text) {
     pttQuestion = ev.text;
     pttFrom = history.length;
@@ -1132,7 +1142,7 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null }) {
 function pttAnswer(): string {
   const said = history
     .slice(pttFrom)
-    .filter((e) => e.kind === "assistant")
+    .filter((e) => e.kind === "assistant" || e.kind === "error") // v2: a failure shows on the caption, not only in the chat
     .map((e) => e.text)
     .join("\n\n");
   return running && streaming ? `${said ? said + "\n\n" : ""}${streaming}` : said;
@@ -1225,6 +1235,13 @@ function Caption() {
           )}
           {ptt === "transcribing" && <div style={{ color: v("dim"), fontSize: "15px" }}>Got it…</div>}
           {ptt === "error" && <div style={{ color: v("warn"), fontSize: "15px" }}>{pttError}</div>}
+          {ptt === "hint" && <div style={{ color: v("dim"), fontSize: "15px" }}>{pttError}</div>}
+          {ptt === "consent" && (
+            <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
+              <Icon name="shield" size={16} />
+              {pttError}
+            </div>
+          )}
           {pttQuestion && (ptt === "transcribing" || ptt === "thinking" || ptt === "answer") && (
             <div style={{ color: v("dim"), fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>“{pttQuestion}”</div>
           )}
