@@ -6,6 +6,7 @@ import {
   routerHook,
   toaster,
 } from "@decky/api";
+import { installOwnTab, ownTabSupported, ownTabWanted, setOwnTabWanted } from "./owntab";
 import {
   DialogButton,
   DropdownItem,
@@ -1784,6 +1785,21 @@ function Panel() {
             <ChordSetting role="dictate" />
           </PanelSectionRow>
         )}
+        {ownTabSupported() && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Own tab in Quick Access"
+              description="Claude's icon in the Quick Access tab strip."
+              checked={ownTabWanted()}
+              onChange={(on) => {
+                setOwnTabWanted(on);
+                removeOwnTab();
+                removeOwnTab = installOwnTab(<OwnTabBody />, <TabIcon />);
+                notify();
+              }}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ToggleField
             label="A chat per game"
@@ -1846,6 +1862,17 @@ function TabIcon() {
   );
 }
 
+let removeOwnTab: () => void = () => {};
+
+function OwnTabBody() {
+  return (
+    <Focusable style={{ height: "100%", overflowY: "auto", paddingBottom: "24px" }}>
+      <div className={staticClasses.Title} style={{ padding: "12px 16px 0" }}>Claude</div>
+      <Panel />
+    </Focusable>
+  );
+}
+
 export default definePlugin(() => {
   const listeners = handlers.map(([n, f]) => [n, addEventListener(n, f)] as const);
   routerHook.addRoute(CHAT_ROUTE, ChatPage, { exact: true });
@@ -1855,6 +1882,8 @@ export default definePlugin(() => {
   const removeSteamHooks = registerSteamHooks();
   const removeTailscale = installTailscale();
   const removeGlance = installGlance();
+  // Ryan 2026-12-04: Claude gets its own QAM tab (default on); also stays under Decky.
+  removeOwnTab = installOwnTab(<OwnTabBody />, <TabIcon />);
   // Automation hooks for scripts/deckctl.py (README captures and demos); same actions as the buttons.
   (window as any).__claudeDeck.ui = {
     talk: () => toggleMic(),
@@ -1897,6 +1926,7 @@ export default definePlugin(() => {
       removeSteamHooks();
       removeTailscale();
       removeGlance();
+      removeOwnTab();
       if (mic !== "off") micStop();
     },
   };
