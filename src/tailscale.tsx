@@ -91,12 +91,14 @@ export function installTailscale(): () => void {
 }
 
 /** One full-width row: status dot + "Tailscale · Connected" + one button; the sign-in QR when it needs one. */
-export function TailscaleRow() {
+/** where="top" shows only while the box can't be reached (sign-in, off, stuck); "bottom" only once connected. */
+export function TailscaleRow({ where }: { where: "top" | "bottom" }) {
   const s = useTs();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   if (!s || s.state === "Missing") return null;
   const on = s.state === "Running";
+  if ((where === "bottom") !== on) return null;
   const login = s.state === "NeedsLogin";
   const dot = on ? (s.box_ok === false ? v("warn") : v("ok")) : login ? v("accent") : v("faint");
   const sub = on
@@ -144,4 +146,9 @@ export function TailscaleRow() {
       {err && <div style={{ fontSize: "12px", color: v("warn") }}>{err}</div>}
     </Focusable>
   );
+}
+
+/** True once Tailscale is connected (the box rows need it). */
+export function useTailscaleOn(): boolean {
+  return useTs()?.state === "Running";
 }

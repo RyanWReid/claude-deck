@@ -360,6 +360,7 @@ class Plugin:
         self.proxy_stale = False   # v2: Tailscale changed since; restart Claude before the next message
         self.ensure_lock = asyncio.Lock()
         self.ts_shortcut = 0
+        self.glance = {}           # v2: box Needs you + jobs for the panel
         self._load()
         try:
             tailnet.write_toggle(HOME)  # what the "Tailscale" entry in the Library runs
@@ -434,7 +435,7 @@ class Plugin:
                 "ptt": self.ptt, "dictate": self.dictate, "game_threads": self.game_threads,
                 "chat_title": self.chat_meta.get("title"), "chat_game": self.chat_meta.get("game"),
                 "ptt_label": deck_tools.chord_label(self.ptt), "dictate_label": deck_tools.chord_label(self.dictate),
-                "remote_url": self.remote_url, "account": self.info.get("account"), "tailscale": self.ts}
+                "remote_url": self.remote_url, "account": self.info.get("account"), "tailscale": self.ts, "glance": self.glance}
 
     async def send(self, prompt, context=None, screenshot=None, spoken=False):
         """Post a message. If Claude is busy it is answered next, like a chat.
@@ -863,6 +864,10 @@ class Plugin:
                                                     "text": tailnet.caption(st, st.get("box_ok"), restarted)})
                 elif n % 20 == 0:
                     await self._ts_status(check_box=False)
+                if n % 40 == 1:  # every 60 s (and right after load): Needs you + box jobs
+                    if not self.ts:
+                        await self._ts_status(check_box=False)
+                    await self.box_glance()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -870,6 +875,26 @@ class Plugin:
 
     async def tailscale_status(self):
         return await self._ts_status(check_box=True)
+
+    async def box_glance(self):
+        """Needs you (count + top 3) and the box's running jobs, for the panel. Polled every 60 s while connected
+        (spec S8). Returns {} when the box can't be reached."""
+        if self.ts.get("state") != "Running":
+            return {}
+        loop = asyncio.get_running_loop()
+        out = {}
+        try:
+            out["needs"] = tailnet.parse_needs(await loop.run_in_executor(
+                None, tailnet.call_tool, BOX, "needs_list", {}, self.ts, _ssl()))
+            out["jobs"] = tailnet.parse_box_jobs(await loop.run_in_executor(
+                None, tailnet.call_tool, BOX, "box_status", {}, self.ts, _ssl()))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.info("box glance: %s", _clip(e, 160))
+            return {}
+        if out != self.glance:
+            self.glance = out
+            await decky.emit("claude_glance", out)
+        return out
 
     async def tailscale_shortcut(self, appid):
         """The frontend added the Library entry: remember it so it's never added twice (or re-added after a delete)."""

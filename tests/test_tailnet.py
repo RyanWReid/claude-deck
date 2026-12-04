@@ -237,6 +237,46 @@ def test_box_call_goes_through_the_proxy_live():
     assert tailnet.box_reachable("https://x", tailnet.parse_status(NEEDS)) is None
 
 
+
+
+NEEDS_TEXT = """Needs you screen: 81 for Ryan in 7 rows (A job waits on you 7, Decide 11). Quote these numbers.
+key=lab:new [post] 23 new drafts to browse, plus 24 older than a week
+key=pins [post] Pin your comment on 18 trial reels
+key=job-894 [decide] No-way thumbnail, no border
+key=job-915 [decide] Add video map repos to catalog"""
+
+
+def test_parse_needs_and_box_jobs():
+    n = tailnet.parse_needs(NEEDS_TEXT)
+    assert n["count"] == 81 and len(n["items"]) == 3, n
+    assert n["items"][0] == {"key": "lab:new", "kind": "post", "title": "23 new drafts to browse, plus 24 older than a week"}
+    assert tailnet.parse_needs("")["count"] == 0
+    j = tailnet.parse_box_jobs(json.dumps({"running_count": 2, "running": [{"title": "a"}, {"title": "b"}]}))
+    assert j == {"count": 2, "titles": ["a", "b"]}, j
+    assert tailnet.parse_box_jobs("Box: busy") is None
+
+
+def test_panel_glance_from_the_box_through_the_proxy_live():
+    """Live: needs_list + box_status as the panel gets them, via a logging proxy standing in for tailscaled."""
+    port = 18057
+    log = os.path.join(TMP, "proxy2.log")
+    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), "connect_proxy.py"), str(port), log])
+    try:
+        time.sleep(0.6)
+        tailnet.PROXY = f"http://127.0.0.1:{port}"
+        st = tailnet.parse_status(running_json())
+        box = "https://ai-box.tail9d1de9.ts.net:8473"
+        needs = tailnet.parse_needs(tailnet.call_tool(box, "needs_list", {}, st))
+        jobs = tailnet.parse_box_jobs(tailnet.call_tool(box, "box_status", {}, st))
+        lines = open(log).read().splitlines()
+    finally:
+        proc.terminate()
+        tailnet.PROXY = "http://127.0.0.1:1055"
+    assert len(lines) == 2 and all(x.startswith("CONNECT ai-box.tail9d1de9.ts.net:8473") for x in lines), lines
+    assert needs["count"] >= len(needs["items"]) and all(i["key"] for i in needs["items"]), needs
+    assert jobs is not None and jobs["count"] >= 0, jobs
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

@@ -35,7 +35,8 @@ import { Icon, IconName, toolIcon } from "./icons";
 import { Markdown } from "./markdown";
 import { SetupCard, SignInBanner, UpdateRow, onAuthEvent, pluginVersion } from "./setup";
 import { SignInCard, installSignInBridge, pendingSignIns, qrDataUrl } from "./signin";
-import { TailscaleRow, installTailscale } from "./tailscale";
+import { TailscaleRow, installTailscale, useTailscaleOn } from "./tailscale";
+import { BoxJobsRow, ChatsRow, NeedsRow, installGlance, setGlance } from "./boxrows";
 import { CSS, THEMES, ThemeId, installFonts, themeById, themeVars, v } from "./theme";
 
 type Kind = "user" | "assistant" | "tool" | "tool_error" | "done" | "error" | "info" | "perm";
@@ -179,6 +180,7 @@ function applyState(s: State) {
   chatGame = (s as any).chat_game ?? null;
   dictateLabel = (s as any).dictate_label ?? dictateLabel;
   remoteUrl = s.remote_url ?? null;
+  setGlance((s as any).glance);
 }
 
 function useStore() {
@@ -1614,7 +1616,10 @@ function Jobs() {
   );
 }
 
+const askFromPanel = (t: string) => submit(t);
+
 function Panel() {
+  const tsOn = useTailscaleOn();
   useStore();
   const app = Router.MainRunningApp;
   const turns = toTurns(history);
@@ -1641,7 +1646,7 @@ function Panel() {
 
           <SetupCard />
 
-          <TailscaleRow />
+          <TailscaleRow where="top" />
 
           {app && (
             <div style={{ ...wide, display: "flex", gap: "12px", alignItems: "center", padding: "10px 12px", borderRadius: v("r"), background: v("surface") }}>
@@ -1723,10 +1728,21 @@ function Panel() {
               <Icon name="chevronRight" size={15} />
             </DialogButton>
           </Stack>
+
+          {/* v2 order (spec section 7, Ryan OK 2026-12-04): last answer, Needs you, jobs, chats, Tailscale, settings */}
+          <NeedsRow ask={askFromPanel} offline={!tsOn} />
+          {tsOn && <BoxJobsRow />}
         </Stack>
       </PanelSection>
 
       <Jobs />
+
+      <PanelSection>
+        <Stack gap={10}>
+          <ChatsRow open={showChats} />
+          <TailscaleRow where="bottom" />
+        </Stack>
+      </PanelSection>
 
       <PanelSection title="Settings">
         <PanelSectionRow>
@@ -1838,6 +1854,7 @@ export default definePlugin(() => {
   const removeSignIn = installSignInBridge(notify, () => viewers > 0, openChatFromToast);
   const removeSteamHooks = registerSteamHooks();
   const removeTailscale = installTailscale();
+  const removeGlance = installGlance();
   // Automation hooks for scripts/deckctl.py (README captures and demos); same actions as the buttons.
   (window as any).__claudeDeck.ui = {
     talk: () => toggleMic(),
@@ -1879,6 +1896,7 @@ export default definePlugin(() => {
       removeSignIn();
       removeSteamHooks();
       removeTailscale();
+      removeGlance();
       if (mic !== "off") micStop();
     },
   };

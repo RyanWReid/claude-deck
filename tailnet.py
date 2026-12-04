@@ -164,3 +164,42 @@ def write_toggle(home):
     os.chmod(tmp, 0o755)
     os.replace(tmp, p)
     return p
+
+
+# --- the box's tools, straight from the panel (no Claude turn) -------------------------------
+def call_tool(box_url, name, args, st, ctx=None, timeout=8):
+    """One stateless MCP tools/call to the box (deckmcp runs stateless + JSON responses). Returns the text."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": args or {}}}).encode()
+    req = urllib.request.Request(box_url + "/mcp", data=body, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    with opener(st, ctx).open(req, timeout=timeout) as r:
+        d = json.loads(r.read().decode())
+    if "error" in d:
+        raise RuntimeError(str(d["error"].get("message", d["error"]))[:200])
+    return "\n".join(c.get("text", "") for c in d.get("result", {}).get("content", []) if c.get("type", "text") == "text")
+
+
+def parse_needs(text, limit=3):
+    """needs_list text -> {count, items: [{key, kind, title}]} (first `limit` items, in the box's order)."""
+    import re
+    m = re.search(r"(\d+) for Ryan", text or "")
+    items = []
+    for line in (text or "").splitlines():
+        mm = re.match(r"key=(\S+) \[([a-z-]+)\] (.+)", line.strip())
+        if mm:
+            items.append({"key": mm.group(1), "kind": mm.group(2), "title": mm.group(3)[:90]})
+    count = int(m.group(1)) if m else len(items)
+    return {"count": count, "items": items[:limit]}
+
+
+def parse_box_jobs(text):
+    """box_status JSON ({"running_count": 1, "running": [...]}) -> {count, titles}, or None."""
+    try:
+        d = json.loads(text or "")
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or "running_count" not in d:
+        return None
+    titles = [str(r.get("title", ""))[:60] for r in (d.get("running") or [])[:3]]
+    return {"count": int(d.get("running_count") or 0), "titles": titles}

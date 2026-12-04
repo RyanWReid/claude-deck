@@ -1,6 +1,7 @@
 """Tiny HTTP CONNECT proxy that logs each target, to check which traffic a client sends through HTTPS_PROXY.
 Usage: python3 connect_proxy.py <port> <logfile>"""
 import asyncio
+import socket
 import sys
 
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
@@ -29,7 +30,7 @@ async def handle(r, w):
         w.close()
         return
     host, port = parts[1].rsplit(":", 1)
-    ur, uw = await asyncio.open_connection(host, int(port))
+    ur, uw = await asyncio.open_connection(host, int(port), family=socket.AF_INET)
     w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
     await w.drain()
     await asyncio.gather(pipe(r, uw), pipe(ur, w))
