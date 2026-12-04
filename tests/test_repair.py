@@ -10,6 +10,11 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import repair  # noqa: E402
 
+
+def _no_net(url, dst):
+    open(dst, "wb").write(b"y" * 2_000_000)
+repair._fetch = _no_net
+
 PASS = []
 
 
@@ -77,6 +82,25 @@ def main():
         raise RuntimeError("Steam's debugger at :8080 is not reachable")
     res = asyncio.run(repair.run(False, broken, sync, home))
     ok("Steam down: one clear item, no crash", any("Steam not reachable" in i["note"] for i in res["items"]))
+    home3 = tempfile.mkdtemp()
+    got = []
+
+    def fake_fetch(url, dst):
+        got.append(url)
+        open(dst, "wb").write(b"x" * 2_000_000)
+    bad = [i for i in asyncio.run(repair.run(False, fake_cdp, sync, home3, fetch=fake_fetch))["items"] if i["name"].startswith("yt-dlp")]
+    ok("yt-dlp missing: found", bad and not bad[0]["ok"])
+    asyncio.run(repair.run(True, fake_cdp, sync, home3, fetch=fake_fetch))
+    y = os.path.join(home3, ".local/bin/yt-dlp")
+    ok("yt-dlp: fetched from its GitHub release, executable", got == [repair.YTDLP_URL] and os.access(y, os.X_OK))
+
+    def offline(url, dst):
+        raise OSError("no network")
+    home4 = tempfile.mkdtemp()
+    r = asyncio.run(repair.run(True, fake_cdp, sync, home4, fetch=offline))
+    yi = [i for i in r["items"] if i["name"].startswith("yt-dlp")][0]
+    ok("offline: yt-dlp item says why, the rest still repaired", not yi["ok"] and "no network" in yi["note"]
+       and all(i["ok"] for i in r["items"] if not i["name"].startswith("yt-dlp")))
     print(f"{sum(PASS)}/{len(PASS)} passed")
     sys.exit(0 if all(PASS) else 1)
 

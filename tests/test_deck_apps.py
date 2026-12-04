@@ -103,5 +103,17 @@ names = [t["strToolName"] for t in da.compat_tools(root)]
 check("proton list from disk", names == ["GE-Proton8-9", "proton_11", "proton_9", "proton_experimental", "proton_hotfix"]
       or sorted(names) == sorted(["GE-Proton8-9", "proton_11", "proton_9", "proton_experimental", "proton_hotfix"]))
 check("EAC runtime and games left out", "LEGO Voyagers" not in str(da.compat_tools(root)) and "EasyAntiCheat" not in str(da.compat_tools(root)))
+# save-media (job 973)
+c = da.save_cmd("https://youtu.be/abc", True, home="/home/deck", ytdlp="/y")
+check("song: audio only m4a into ~/Music", c[:1] == ["/y"] and "-x" in c and "m4a" in c and "/home/deck/Music" in c and c[-1] == "https://youtu.be/abc")
+c = da.save_cmd("https://youtu.be/abc", False, home="/home/deck", ytdlp="/y")
+check("video: mp4 <=1080p into ~/Videos, one video not a playlist", "/home/deck/Videos" in c and "mp4" in c and "--no-playlist" in c and "-x" not in c)
+try:
+    da.save_cmd("rm -rf ~", True)
+    check("non-link refused", False)
+except ValueError:
+    check("non-link refused", True)
+da.YTDLP = "/nonexistent/yt-dlp"
+check("no yt-dlp: says Repair installs it", "Repair" in da.save_media("https://x.y/z").get("error", ""))
 print(f"{passed}/{total}")
 sys.exit(0 if passed == total else 1)

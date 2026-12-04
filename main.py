@@ -61,6 +61,7 @@ SAFE_TOOLS = [
     "mcp__box__memory_read", "mcp__box__skills_search", "mcp__box__skill_read",
     # job 970: open apps and music (his ask is his yes; nothing here deletes anything)
     "mcp__steam__list_apps", "mcp__steam__open_app", "mcp__steam__music",
+    "mcp__steam__save_media",  # job 973: saves into ~/Music or ~/Videos only, never overwrites a system file
 ]
 DENY_TOOLS = ["Read(~/.ssh/**)", "Read(~/.claude/.credentials.json)", "Read(~/.local/state/claude-deck/secrets/**)"]
 
@@ -82,7 +83,7 @@ def _core_card():
 
 
 SYSTEM_PROMPT = _core_card()
-DECK_SKILLS = ("deck-apps-music", "game-help", "optimize", "install", "box-link")
+DECK_SKILLS = ("deck-apps-music", "game-help", "optimize", "install", "box-link", "save-media")
 
 
 def sync_skills(home=None, src=None):
@@ -107,7 +108,8 @@ _AUTH_RE = re.compile(r"Failed to authenticate|OAuth (session|token)[^\n]*(expir
                       r"authentication_failed|Not logged in|Please run /login|Invalid API key|invalid x-api-key", re.I)
 _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Start fresh (job 973, Ryan 2026-12-04 1:06 AM): said or typed, these start a clean chat; the old one stays in Chats.
-FRESH_RE = re.compile(r"^\W*(new chat|start (a )?fresh( chat)?|fresh start|start over|reset( the)?( chat)?)\W*$", re.I)
+# "dart/art/star fresh": what Whisper heard on the real Deck when the first sound was clipped
+FRESH_RE = re.compile(r"^\W*(new chat|(start|dart|art|star) (a )?fresh( chat)?|fresh start|start over|reset( the)?( chat)?)\W*$", re.I)
 REFUSE_RE = re.compile(r"^(I can't|I cannot|I'm not able to|I am not able to|I won't|Sorry, I can't)\b", re.I)
 HANG_S = 120      # a turn with no event for this long counts as stuck
 LOOP_REPEATS = 3  # the same step this many times in a row counts as a loop

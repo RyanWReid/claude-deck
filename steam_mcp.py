@@ -186,6 +186,12 @@ return { current, tools: null };
         "schema": {"action": {"type": "string"}, "player": {"type": "string"}, "uri": {"type": "string"}},
         "required": ["action"],
     },
+    "save_media": {
+        "description": "Save a video or a song from a link (YouTube and most sites) with yt-dlp: audio=true saves the song "
+                       "as m4a in ~/Music, otherwise the video as mp4 (up to 1080p) in ~/Videos. Returns the saved file.",
+        "schema": {"url": {"type": "string"}, "audio": {"type": "boolean"}},
+        "required": ["url"],
+    },
     "set_compat_tool": {
         "description": "Force a compatibility tool for a game by its internal name (strToolName from list_compat_tools). Empty string resets to default.",
         "schema": {"appid": {"type": "integer"}, "tool": {"type": "string"}},
@@ -474,6 +480,11 @@ def call_tool(name, args):
     if name == "sign_in":
         try:
             return json.dumps(asyncio.run(sign_in(args))), False
+        except Exception as e:
+            return f"{type(e).__name__}: {e}", True
+    if name == "save_media":
+        try:
+            return json.dumps(deck_apps.save_media(args["url"], bool(args.get("audio")))), False
         except Exception as e:
             return f"{type(e).__name__}: {e}", True
     if name in ("list_apps", "open_app", "music", "list_compat_tools"):

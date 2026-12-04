@@ -78,6 +78,33 @@ def files(fix, home=None, gold=GOLD):
     return items
 
 
+YTDLP = "~/.local/bin/yt-dlp"
+YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+
+
+def ytdlp(fix, home=None, fetch=None):
+    """The save-video/song skill needs yt-dlp (one self-contained file from its GitHub releases)."""
+    p = x(YTDLP, home)
+    ok, fixed, note = os.path.isfile(p) and os.access(p, os.X_OK) and os.path.getsize(p) > 1_000_000, False, ""
+    if not ok and fix:
+        try:
+            tmp = p + ".part"
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            (fetch or _fetch)(YTDLP_URL, tmp)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, p)
+            ok, fixed = os.path.getsize(p) > 1_000_000, True
+        except Exception as e:  # offline: say so, the rest of Repair still runs
+            note = "download failed: %s" % e
+    return [{"name": "yt-dlp (save videos and songs)", "ok": ok, "fixed": fixed, "note": note if not ok else ""}]
+
+
+def _fetch(url, dst):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=60) as r, open(dst, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
 def spotify_flags(fix, home=None):
     if not os.path.isdir(x(SPOTIFY_DIR, home)):
         return [{"name": "Spotify scale", "ok": True, "fixed": False, "note": "Spotify not installed"}]
@@ -211,9 +238,9 @@ async def steam(fix, cdp_eval, home=None, force_art=False):
         return [{"name": "Library tiles", "ok": False, "fixed": False, "note": "Steam not reachable: %s" % e}]
 
 
-async def run(fix, cdp_eval, sync, home=None, force_art=False):
+async def run(fix, cdp_eval, sync, home=None, force_art=False, fetch=None):
     """The whole Repair. Files first (the tiles point at them), then Steam."""
-    items = files(fix, home) + spotify_flags(fix, home) + skills(fix, sync, home) + await steam(fix, cdp_eval, home, force_art)
+    items = files(fix, home) + ytdlp(fix, home, fetch) + spotify_flags(fix, home) + skills(fix, sync, home) + await steam(fix, cdp_eval, home, force_art)
     return {"ok": all(i["ok"] for i in items), "fixed": [i["name"] for i in items if i["fixed"]], "items": items}
 
 

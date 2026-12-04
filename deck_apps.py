@@ -231,3 +231,33 @@ def music(action, player="", uri="", run=subprocess.run, sleep=time.sleep):
         sleep(0.2)
         after = player_status(target, run=run)
     return {"ok": True, "action": action, **after}
+
+
+# --- save a video or song (job 973, Ryan 2026-12-04 1:00 AM; songs come from YouTube with yt-dlp, never bought) ------
+YTDLP = os.path.expanduser("~/.local/bin/yt-dlp")
+YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+
+
+def save_cmd(url, audio, home=None, ytdlp=YTDLP):
+    """yt-dlp command: songs -> ~/Music as m4a (audio only), videos -> ~/Videos as mp4 (<=1080p). Pure, tested."""
+    if not re.match(r"^https?://", url or ""):
+        raise ValueError("give a full http(s) link")
+    home = home or os.path.expanduser("~")
+    out = os.path.join(home, "Music" if audio else "Videos")
+    cmd = [ytdlp, "--no-playlist", "--restrict-filenames", "-P", out, "-o", "%(title).80s.%(ext)s",
+           "--print", "after_move:filepath"]
+    if audio:
+        cmd += ["-x", "--audio-format", "m4a"]
+    else:
+        cmd += ["-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b", "--merge-output-format", "mp4"]
+    return cmd + [url]
+
+
+def save_media(url, audio=False, run=subprocess.run, timeout=900):
+    if not os.access(YTDLP, os.X_OK):
+        return {"error": "yt-dlp is not on the Deck yet: Settings > Repair installs it"}
+    r = run(save_cmd(url, audio), capture_output=True, text=True, timeout=timeout)
+    files = [ln for ln in (r.stdout or "").splitlines() if ln.startswith("/")]
+    if r.returncode or not files:
+        return {"error": ((r.stderr or r.stdout or "").strip().splitlines() or ["yt-dlp failed"])[-1][:300]}
+    return {"saved": files[-1], "folder": "Music" if audio else "Videos"}
