@@ -12,6 +12,7 @@ import time
 
 import aiohttp
 
+import deck_apps
 import deck_tools
 
 CDP_LIST = "http://127.0.0.1:8080/json"
@@ -157,10 +158,33 @@ return { name: o.display_name, launch_options: d.strLaunchOptions };
 """,
     },
     "list_compat_tools": {
-        "description": "List the compatibility tools (Proton versions) available for a game.",
+        "description": "List the compatibility tools (Proton versions) installed, and the one a game uses now (give appid).",
         "schema": {"appid": {"type": "integer"}},
-        "required": ["appid"],
-        "js": "return await SteamClient.Apps.GetAvailableCompatTools(Number(ARGS.appid));",
+        "required": [],
+        "js": r"""
+let current = null;
+if (ARGS.appid) { const d = await appDetails(ARGS.appid); current = { tool: d.strCompatToolName, display: d.strCompatToolDisplayName }; }
+if (typeof SteamClient.Apps.GetAvailableCompatTools === "function" && ARGS.appid)
+  return { current, tools: await SteamClient.Apps.GetAvailableCompatTools(Number(ARGS.appid)) };
+return { current, tools: null };
+""",
+    },
+    "list_apps": {
+        "description": "List what can be opened: installed Steam games, non-Steam shortcuts and installed Flatpak apps.",
+        "schema": {},
+    },
+    "open_app": {
+        "description": "Open any app or game by name (Spotify, Brave, a game...). Finds Steam games, non-Steam shortcuts and "
+                       "installed Flatpaks; adds a Library shortcut the first time a Flatpak has none so it runs in Game Mode. "
+                       "Returns choices when the name is ambiguous.",
+        "schema": {"name": {"type": "string"}},
+        "required": ["name"],
+    },
+    "music": {
+        "description": "Control music through MPRIS (Spotify, browsers, most players): action status | play | pause | toggle | "
+                       "next | previous | stop | open_uri (uri = spotify:... or a link). Optional player name.",
+        "schema": {"action": {"type": "string"}, "player": {"type": "string"}, "uri": {"type": "string"}},
+        "required": ["action"],
     },
     "set_compat_tool": {
         "description": "Force a compatibility tool for a game by its internal name (strToolName from list_compat_tools). Empty string resets to default.",
@@ -373,6 +397,63 @@ def restore_backup(file):
     return {"restored": file, "files": len(members), "previous_saved_to": safety and safety["file"]}
 
 
+JS_APPS = r"""
+const keep = o => o.app_type === SHORTCUT || ([1, 2, 8].includes(o.app_type) && o.installed);
+const apps = (appStore.allApps || []).filter(keep);
+const withDetails = async o => {
+  if (o.app_type !== SHORTCUT) return { appid: o.appid, name: o.display_name, kind: "game", installed: !!o.installed };
+  const d = await Promise.race([appDetails(o.appid).catch(() => null), sleep(3000).then(() => null)]);
+  return { appid: o.appid, name: o.display_name, kind: "shortcut", installed: true,
+           exe: d?.strShortcutExe || "", launch: d?.strShortcutLaunchOptions || d?.strLaunchOptions || "" };
+};
+return await Promise.all(apps.map(withDetails));
+"""
+
+JS_RUN = r"""
+const o = appOverview(ARGS.appid);
+SteamClient.Apps.RunGame(gameId(o), "", -1, 100);
+return { opened: o.display_name, appid: o.appid };
+"""
+
+JS_ADD_AND_RUN = r"""
+const exe = '"/usr/bin/flatpak"', opts = `run ${ARGS.flatpak}`;
+const id = await SteamClient.Apps.AddShortcut(ARGS.name, exe, opts, "");
+if (!id) throw new Error("Steam did not create the shortcut");
+SteamClient.Apps.SetShortcutName(id, ARGS.name);
+SteamClient.Apps.SetShortcutExe(id, exe);
+SteamClient.Apps.SetShortcutStartDir(id, '"/home/deck"');
+SteamClient.Apps.SetShortcutLaunchOptions(id, opts);
+let o = null;
+for (let i = 0; i < 25 && !o; i++) { o = appStore.GetAppOverviewByAppID(id); if (!o) await sleep(200); }
+if (!o) throw new Error(`Shortcut ${id} made but not in the Library yet; try again`);
+SteamClient.Apps.RunGame(gameId(o), "", -1, 100);
+return { opened: ARGS.name, appid: id, created_shortcut: true };
+"""
+
+
+async def deck_apps_tool(name, args):
+    if name == "music":
+        return deck_apps.music(args.get("action", "status"), args.get("player", ""), args.get("uri", ""))
+    if name == "list_compat_tools":
+        r = json.loads(await cdp_eval(TOOLS["list_compat_tools"]["js"], args) or "{}")
+        if r.get("tools") is None:  # Steam client 2026-12 dropped Apps.GetAvailableCompatTools
+            r["tools"] = deck_apps.compat_tools()
+            r["source"] = "disk (compatibilitytools.d + steamapps/common)"
+        return r
+    steam_apps = json.loads(await cdp_eval(JS_APPS, {}) or "[]")
+    flat = deck_apps.flatpaks()
+    if name == "list_apps":
+        return {"steam": [{"name": a["name"], "appid": a["appid"], "kind": a["kind"]} for a in steam_apps],
+                "flatpaks": flat}
+    r = deck_apps.resolve(args.get("name", ""), steam_apps, flat)
+    if "pick" not in r:
+        return {"ok": False, **r, "hint": "ask which one" if "choices" in r else "not installed: offer to install it"}
+    p = r["pick"]
+    if p["type"] == "flatpak":
+        return {"ok": True, **json.loads(await cdp_eval(JS_ADD_AND_RUN, {"name": p["name"], "flatpak": p["flatpak"]}))}
+    return {"ok": True, **json.loads(await cdp_eval(JS_RUN, {"appid": p["appid"]}))}
+
+
 def call_tool(name, args):
     t = TOOLS.get(name)
     if not t:
@@ -393,6 +474,11 @@ def call_tool(name, args):
     if name == "sign_in":
         try:
             return json.dumps(asyncio.run(sign_in(args))), False
+        except Exception as e:
+            return f"{type(e).__name__}: {e}", True
+    if name in ("list_apps", "open_app", "music", "list_compat_tools"):
+        try:
+            return json.dumps(asyncio.run(deck_apps_tool(name, args))), False
         except Exception as e:
             return f"{type(e).__name__}: {e}", True
     body = args.get("code", "") if name == "steam_js" else t["js"]
