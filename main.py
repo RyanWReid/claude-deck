@@ -12,6 +12,7 @@ import decky
 sys.path.insert(0, decky.DECKY_PLUGIN_DIR)
 import deck_tools  # noqa: E402
 import consent  # noqa: E402  (v2: spoken ask = yes, saves first)
+import tailnet  # noqa: E402  (v2: Tailscale status, Library toggle, proxy to the box)
 
 HOME = decky.DECKY_USER_HOME
 OAUTH_TOKEN_FILE = f"{HOME}/.local/state/claude-deck/secrets/oauth_token"
@@ -247,14 +248,15 @@ def _ssl():
     return ssl.create_default_context()
 
 
-async def _record_on_box(question, answer, game=""):
-    """POST one Deck turn to the box (deckmcp /deck/turn). Off the tailnet this just fails quietly."""
+async def _record_on_box(question, answer, game="", st=None):
+    """POST one Deck turn to the box (deckmcp /deck/turn), through tailscaled's local proxy (userspace
+    Tailscale has no tunnel). Off the tailnet this just fails quietly."""
     import urllib.request
 
     def post():
         req = urllib.request.Request(BOX + "/deck/turn", method="POST", headers={"Content-Type": "application/json"},
                                      data=json.dumps({"question": question[:2000], "answer": answer[:4000], "game": game}).encode())
-        with urllib.request.urlopen(req, timeout=8, context=_ssl()) as r:
+        with tailnet.opener(st or {}, _ssl()).open(req, timeout=8) as r:
             return r.status
     try:
         await asyncio.get_running_loop().run_in_executor(None, post)
@@ -353,7 +355,14 @@ class Plugin:
         self.ptt_shot = None
         self.remote_url = None
         self.recorder = deck_tools.Recorder()
+        self.ts = {}               # v2: last Tailscale status (tailnet.parse_status + box_ok)
+        self.proc_proxy = False    # v2: the Claude process was started with tailscaled's proxy
         self._load()
+        try:
+            tailnet.write_toggle(HOME)  # what the "Tailscale" entry in the Library runs
+        except OSError as e:
+            decky.logger.info("tailscale toggle not written: %s", e)
+        self.ts_task = asyncio.create_task(self._ts_watch())
         self.chords = deck_tools.ChordWatcher(self._ptt_down, self._ptt_up, decky.logger.info)
         self._bind_chords()
         self.chords.start()
@@ -366,6 +375,7 @@ class Plugin:
 
     async def _unload(self):
         await self.chords.stop()
+        self.ts_task.cancel()
         await self.recorder.cancel()
         await self.speaker.stop()
         await self._kill()
@@ -420,7 +430,7 @@ class Plugin:
                 "ptt": self.ptt, "dictate": self.dictate, "game_threads": self.game_threads,
                 "chat_title": self.chat_meta.get("title"), "chat_game": self.chat_meta.get("game"),
                 "ptt_label": deck_tools.chord_label(self.ptt), "dictate_label": deck_tools.chord_label(self.dictate),
-                "remote_url": self.remote_url, "account": self.info.get("account")}
+                "remote_url": self.remote_url, "account": self.info.get("account"), "tailscale": self.ts}
 
     async def send(self, prompt, context=None, screenshot=None, spoken=False):
         """Post a message. If Claude is busy it is answered next, like a chat.
@@ -789,6 +799,76 @@ class Plugin:
                 "url": asset["browser_download_url"] if asset else None, "notes": (rel.get("body") or "")[:600]}
 
     # --- background jobs (transient systemd user units named claude-*) ------------
+    # --- Tailscale (v2: the Library entry + the panel row) ---------------------------
+    async def _ts_run(self, *args, timeout=6):
+        """Run the userspace tailscale CLI; stdout only (version warnings on stderr would break the JSON)."""
+        try:
+            p = await asyncio.create_subprocess_exec(*tailnet.cmd(HOME, *args), env=_env(),
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except (FileNotFoundError, PermissionError):
+            return 127, "", ""
+        try:
+            out, err = await asyncio.wait_for(p.communicate(), timeout)
+        except asyncio.TimeoutError:
+            p.kill()
+            return 124, "", "timed out"
+        return p.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+
+    async def _ts_status(self, check_box=True):
+        rc, out, err = await self._ts_run("status", "--json")
+        st = tailnet.parse_status(out or err, rc)
+        st["toggle"] = tailnet.paths(HOME)["toggle"]  # the Library entry runs this
+        if check_box:
+            st["box_ok"] = await asyncio.get_running_loop().run_in_executor(
+                None, tailnet.box_reachable, BOX, st, _ssl())
+        else:
+            st["box_ok"] = self.ts.get("box_ok") if self.ts.get("state") == st["state"] else None
+        await self._ts_changed(st)
+        return st
+
+    async def _ts_changed(self, st):
+        old, self.ts = self.ts, st
+        if (old.get("state"), old.get("box_ok"), old.get("auth_url")) != (st["state"], st.get("box_ok"), st["auth_url"]):
+            await decky.emit("claude_tailscale", st)
+        # A Claude started before Tailscale came up can't reach the box (or the reverse): restart it
+        # between turns; the next message resumes the same chat.
+        if self._alive() and not self.running and bool(tailnet.proxy_env(st)) != self.proc_proxy:
+            decky.logger.info("tailscale %s: restarting Claude for the proxy change", st["state"])
+            await self._kill()
+
+    async def _ts_watch(self):
+        """Watch the Library toggle's event file; refresh the status every 30 s for the panel."""
+        ev = tailnet.paths(HOME)["event"]
+        seen = os.path.getmtime(ev) if os.path.exists(ev) else 0
+        n = 0
+        while True:
+            try:
+                await asyncio.sleep(1.5)
+                n += 1
+                m = os.path.getmtime(ev) if os.path.exists(ev) else 0
+                if m != seen:
+                    seen = m
+                    st = await self._ts_status(check_box=True)
+                    await decky.emit("claude_ptt", {"phase": "hint", "text": tailnet.caption(st, st.get("box_ok")), "ms": 4000})
+                elif n % 20 == 0:
+                    await self._ts_status(check_box=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                decky.logger.info("tailscale watch: %s", _clip(e, 160))
+
+    async def tailscale_status(self):
+        return await self._ts_status(check_box=True)
+
+    async def tailscale_set(self, up):
+        """Connect or disconnect (the panel button: Ryan's own tap)."""
+        await self._cmd("systemctl", "--user", "start", "tailscaled.service", timeout=10)
+        rc, out, err = await self._ts_run("up", "--timeout=15s", timeout=20) if up else await self._ts_run("down")
+        st = await self._ts_status(check_box=True)
+        if rc not in (0, 124) and st["state"] != "NeedsLogin":
+            st["error"] = _clip((err or out).strip(), 200)
+        return st
+
     async def list_jobs(self):
         out = []
         try:
@@ -1119,8 +1199,12 @@ class Plugin:
         self.turn_active = False
         self.spoken.clear()
         self.remote_url = None
+        # v2: userspace Tailscale -> the box MCP goes through tailscaled's proxy (Anthropic stays direct)
+        st = await self._ts_status(check_box=False)
+        proxy = tailnet.proxy_env(st)
+        self.proc_proxy = bool(proxy)
         self.proc = await asyncio.create_subprocess_exec(
-            *args, cwd=HOME, env=_env(),
+            *args, cwd=HOME, env={**_env(), **proxy},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=64 * 1024 * 1024)
         self.ready = asyncio.get_running_loop().create_future()
@@ -1362,7 +1446,7 @@ class Plugin:
                 await decky.emit("claude_notice", f"Retrying… ({ev.get('error') or 'busy'})")
         elif t == "result":
             if self.turn_text and self.turn_question:  # v2: the turn goes into Studio's "Steam Deck" thread
-                asyncio.create_task(_record_on_box(" / ".join(self.turn_question), "\n\n".join(self.turn_text), self.last_game))
+                asyncio.create_task(_record_on_box(" / ".join(self.turn_question), "\n\n".join(self.turn_text), self.last_game, self.ts))
             self.turn_question = []
             self.turn_active = False
             self.turn_spoken = False

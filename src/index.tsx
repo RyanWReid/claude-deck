@@ -35,6 +35,7 @@ import { Icon, IconName, toolIcon } from "./icons";
 import { Markdown } from "./markdown";
 import { SetupCard, SignInBanner, UpdateRow, onAuthEvent, pluginVersion } from "./setup";
 import { SignInCard, installSignInBridge, pendingSignIns, qrDataUrl } from "./signin";
+import { TailscaleRow, installTailscale } from "./tailscale";
 import { CSS, THEMES, ThemeId, installFonts, themeById, themeVars, v } from "./theme";
 
 type Kind = "user" | "assistant" | "tool" | "tool_error" | "done" | "error" | "info" | "perm";
@@ -1102,7 +1103,7 @@ function pttSet(phase: PttPhase, hideAfterMs?: number) {
   notify();
 }
 
-function onPtt(ev: { phase: string; text?: string; shot?: string | null }) {
+function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: number }) {
   if (ev.phase === "listening") {
     pttQuestion = "";
     pttSet("listening");
@@ -1118,7 +1119,7 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null }) {
   else if (ev.phase === "idle" || ev.phase === "dismiss") pttSet("idle");
   else if (ev.phase === "hint") {
     pttError = ev.text || "Hold the buttons while you talk.";
-    pttSet("hint", 1800);
+    pttSet("hint", ev.ms ?? 1800);
   } else if (ev.phase === "consent") {
     // v2: a Deck change waiting on Ryan (announce: tap to cancel; confirm: hold and say yes)
     pttError = ev.text || "";
@@ -1640,6 +1641,8 @@ function Panel() {
 
           <SetupCard />
 
+          <TailscaleRow />
+
           {app && (
             <div style={{ ...wide, display: "flex", gap: "12px", alignItems: "center", padding: "10px 12px", borderRadius: v("r"), background: v("surface") }}>
               <div style={{ width: "36px", height: "36px", flexShrink: 0, borderRadius: v("r-sm"), background: v("surface2"), display: "flex", alignItems: "center", justifyContent: "center", color: v("dim") }}>
@@ -1834,6 +1837,7 @@ export default definePlugin(() => {
   const removeFonts = installFonts();
   const removeSignIn = installSignInBridge(notify, () => viewers > 0, openChatFromToast);
   const removeSteamHooks = registerSteamHooks();
+  const removeTailscale = installTailscale();
   // Automation hooks for scripts/deckctl.py (README captures and demos); same actions as the buttons.
   (window as any).__claudeDeck.ui = {
     talk: () => toggleMic(),
@@ -1874,6 +1878,7 @@ export default definePlugin(() => {
       removeFonts();
       removeSignIn();
       removeSteamHooks();
+      removeTailscale();
       if (mic !== "off") micStop();
     },
   };
