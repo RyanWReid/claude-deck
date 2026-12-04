@@ -1867,7 +1867,6 @@ let removeOwnTab: () => void = () => {};
 function OwnTabBody() {
   return (
     <Focusable style={{ height: "100%", overflowY: "auto", paddingBottom: "24px" }}>
-      <div className={staticClasses.Title} style={{ padding: "12px 16px 0" }}>Claude</div>
       <Panel />
     </Focusable>
   );

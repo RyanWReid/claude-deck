@@ -37,9 +37,33 @@ export function setOwnTabWanted(on: boolean) {
   }
 }
 
+/** decky-loader #1014 root cause (Decky 3.3.0 TabsHook.render, read on Ryan's Deck 2026-12-04): when the strip's
+ * Decky tab count != this.tabs.length it appends ALL tabs again without removing the old ones, so each QAM render
+ * after a tab is added grows the strip. Wrap it: on a mismatch, drop the stale Decky entries first, then let Decky
+ * add exactly one of each. Matching counts keep Decky's own fast path. */
+export function patchTabsRender(h: any = hook()): () => void {
+  if (!h || typeof h.render !== "function" || h.__claudeRenderPatched) return () => {};
+  const orig = h.render;
+  h.render = function (existing: any[], visible: boolean) {
+    if (Array.isArray(existing)) {
+      const n = existing.reduce((a, t) => (t?.decky ? a + 1 : a), 0);
+      if (n !== (this.tabs?.length ?? n)) {
+        for (let i = existing.length - 1; i >= 0; i--) if (existing[i]?.decky) existing.splice(i, 1);
+      }
+    }
+    return orig.call(this, existing, visible);
+  };
+  h.__claudeRenderPatched = true;
+  return () => {
+    if (h.render !== orig) h.render = orig;
+    delete h.__claudeRenderPatched;
+  };
+}
+
 /** Remove every copy of our tab (leftovers from a reload or a duplicate), then add one. Returns the remover. */
 export function installOwnTab(content: ReactNode, icon: ReactNode, h: TabsHook | undefined = hook()): () => void {
   if (!ownTabSupported(h)) return () => {};
+  patchTabsRender(h);
   const clear = () => {
     for (let i = 0; i < 5; i++) {
       h!.removeById!(TAB_ID);
@@ -48,5 +72,6 @@ export function installOwnTab(content: ReactNode, icon: ReactNode, h: TabsHook |
   };
   clear();
   if (ownTabWanted()) h!.add!({ id: TAB_ID, title: null, content, icon });
+  // The render fix stays after unload on purpose: Decky's render has the same bug when a tab is removed.
   return clear;
 }

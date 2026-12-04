@@ -34,5 +34,39 @@ check("toggle off -> no tab", ours(h) === 0);
 setOwnTabWanted(true);
 check("no hook -> unsupported, no throw", !ownTabSupported(undefined) && typeof installOwnTab("c", "i", undefined) === "function");
 check("hook without removeById -> unsupported", !ownTabSupported({ add: () => {} } as any));
+// Decky 3.3.0's real TabsHook.render logic (read on Ryan's Deck): the #1014 growth, with and without our patch.
+function deckyHook() {
+  return {
+    tabs: [{ id: 999 }] as { id: number }[],
+    add(t: { id: number }) { this.tabs.push(t); },
+    removeById(id: number) { this.tabs = this.tabs.filter((t) => t.id !== id); },
+    render(existing: any[], _visible: boolean) {
+      const n = existing.reduce((p, c) => (c.decky ? p + 1 : p), 0);
+      if (n == this.tabs.length) return;
+      for (const t of this.tabs) existing.push({ key: t.id, decky: true });
+    },
+  };
+}
+const strip = () => [{ key: "notifications" }, { key: "settings" }];
+const icons = (s: any[]) => s.filter((t) => t.decky).length;
+{
+  const d = deckyHook();
+  const s = strip();
+  d.render(s, true); // QAM rendered once with Decky's tab
+  d.add({ id: TAB_ID }); // a plugin adds its tab after that (what we did)
+  for (let i = 0; i < 20; i++) d.render(s, true);
+  check("unpatched Decky render grows the strip (#1014 reproduced)", icons(s) > 2);
+}
+{
+  const d = deckyHook();
+  const s = strip();
+  d.render(s, true);
+  const rm = installOwnTab("c", "i", d as any);
+  for (let i = 0; i < 20; i++) d.render(s, true);
+  check("patched: 20 renders -> exactly Decky + Claude", icons(s) === 2 && s.length === 4);
+  rm();
+  d.render(s, true);
+  check("after unload: only Decky's tab", icons(s) === 1 && s.length === 3);
+}
 console.log(`${pass}/${total}`);
 process.exit(pass === total ? 0 : 1);
