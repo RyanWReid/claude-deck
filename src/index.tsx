@@ -1100,6 +1100,8 @@ type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | 
 let ptt: PttPhase = "idle";
 let pttQuestion = "";
 let pttError = "";
+/** job 979: the Deck change in progress ("Doing: …"); stays on the caption after its announce until the next one. */
+let pttStep = "";
 let pttFrom = 0; // history length when the question was sent; the answer is what comes after
 let pttHide: ReturnType<typeof setTimeout> | null = null;
 
@@ -1114,9 +1116,11 @@ function pttSet(phase: PttPhase, hideAfterMs?: number) {
 function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: number }) {
   if (ev.phase === "listening") {
     pttQuestion = "";
+    pttStep = "";
     pttSet("listening");
   } else if (ev.phase === "dictating") {
     pttQuestion = "";
+    pttStep = "";
     pttSet("dictating");
   } else if (ev.phase === "dictated" && ev.text) {
     pttQuestion = ev.text;
@@ -1133,7 +1137,8 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
     pttError = ev.text || "";
     pttSet("consent");
   } else if (ev.phase === "consent_done") {
-    pttError = ev.text || "";
+    // job 979: keep the step on the caption (was: back to "Thinking" + the quote, then the next announce: flashing)
+    pttStep = ev.text || "";
     pttSet("thinking");
   } else if (ev.phase === "offer_fresh") {
     // job 973: after an error, refusal, loop or hang the caption offers a clean chat; A = yes (backend listens)
@@ -1148,6 +1153,7 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
     pttSet("error", 6000);
   } else if (ev.phase === "heard" && ev.text) {
     pttQuestion = ev.text;
+    pttStep = "";
     pttFrom = history.length;
     pttSet("thinking");
     const inGame = !!Router.MainRunningApp;
@@ -1259,16 +1265,16 @@ function Caption() {
               {pttError}
             </div>
           )}
+          {pttQuestion && (ptt === "transcribing" || ptt === "thinking" || ptt === "answer" || ptt === "consent") && (
+            <div style={{ color: v("dim"), fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>“{pttQuestion}”</div>
+          )}
           {ptt === "consent" && (
             <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
               <Icon name="shield" size={16} />
               {pttError}
             </div>
           )}
-          {pttQuestion && (ptt === "transcribing" || ptt === "thinking" || ptt === "answer") && (
-            <div style={{ color: v("dim"), fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>“{pttQuestion}”</div>
-          )}
-          {ptt === "thinking" && !needsYou && <div style={{ color: v("body"), fontSize: "15px" }}>{notice || "Thinking"}</div>}
+          {ptt === "thinking" && !needsYou && <div style={{ color: v("body"), fontSize: "15px" }}>{notice || pttStep || "Thinking"}</div>}
           {needsYou && (
             <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
               <Icon name="shield" size={16} />

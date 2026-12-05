@@ -103,6 +103,17 @@ def test_spoken_install_is_announced_then_allowed():
     assert any(n == "claude_ptt" and e.get("phase") == "consent" for n, e in EMITS)
 
 
+def test_announce_steady_caption():
+    """job 979: each announce says only the step (the caption's quote line shows what he said) and the step stays up
+    after the wait; it used to flash 'Heard: "<doubled words>"' then 'Doing it.' for every tool in the turn."""
+    EMITS.clear()
+    run(plugin("Set this up for me.")._policy(INSTALL))
+    caps = [e for n, e in EMITS if n == "claude_ptt"]
+    assert [c["phase"] for c in caps] == ["consent", "consent_done"], caps
+    assert "Heard" not in caps[0]["text"] and caps[0]["text"].startswith("Doing: ") and "Tap to cancel" in caps[0]["text"], caps
+    assert caps[1]["text"] == caps[0]["text"].replace(". Tap to cancel.", ""), caps
+
+
 def test_tap_during_announce_cancels():
     async def go():
         p = plugin()

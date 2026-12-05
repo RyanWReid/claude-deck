@@ -154,7 +154,7 @@ async def transcribe(wav):
         import wave
         with wave.open(wav) as w:
             secs = w.getnframes() / w.getframerate()
-        ctx = min(1500, max(256, -(-int(secs * 50 + 128) // 64) * 64))
+        ctx = audio_ctx(secs)
     except Exception:
         ctx = 1500
     code, out, err = await _run(WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav, "-l", "en",
@@ -174,7 +174,38 @@ async def transcribe(wav):
     text = re.sub(r"\s{2,}", " ", text).strip()
     if not re.search(r"[A-Za-z]{2}", text):
         return ""
-    return text
+    return collapse_repeats(text)
+
+
+def audio_ctx(secs):
+    """Whisper audio-context frames (50 per second) for a clip of `secs`.
+    Job 979 (Ryan 2026-12-04 3:50 PM: "it keeps repeating over and over"): the old window (clip + 128 frames, floor
+    256) left whisper too little room past the speech, and it looped the sentence: "Set this up for me. Set this up
+    for me.", the RTL-SDR question 7 times. Clip + 256 frames, floor 384: 0/25 repeats vs 2/25, and faster."""
+    return min(1500, max(384, -(-int(secs * 50 + 256) // 64) * 64))
+
+
+def collapse_repeats(text):
+    """Safety net for whisper's loop: the same sentence (or a 3+ word run) said back to back is kept once."""
+    import re
+    parts = [p for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p]
+    key = lambda s: re.sub(r"[^a-z0-9' ]", "", s.lower()).strip()  # noqa: E731
+    out = []
+    for p in parts:
+        if out and len(key(p).split()) >= 3 and key(p) == key(out[-1]):   # "Yes. Yes." is real speech
+            continue
+        out.append(p)
+    text = " ".join(out)
+    words = text.split()
+    i = 0
+    while i < len(words):
+        for n in range(min(12, (len(words) - i) // 2), 2, -1):
+            if [w.lower().strip(".,!?") for w in words[i:i + n]] == [w.lower().strip(".,!?") for w in words[i + n:i + 2 * n]]:
+                del words[i + n:i + 2 * n]
+                break
+        else:
+            i += 1
+    return " ".join(words)
 
 
 # --- spoken replies -------------------------------------------------------------------------

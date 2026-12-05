@@ -1490,8 +1490,10 @@ class Plugin:
         if decision == "deny":
             return _hook_out("deny", reason)
         if decision == "announce":
-            ok = await self._wait_on_ryan("announce", f"Heard: “{_clip(self.last_heard, 80)}”. Doing: {how}. Tap to cancel.",
-                                          consent.ANNOUNCE_S)
+            # job 979 (Ryan 3:55 PM "flashing ... back and forth"): the caption's quote line already shows what he
+            # said, so the announce says only the step; after the wait the same step stays up (doing=...).
+            ok = await self._wait_on_ryan("announce", f"Doing: {how}. Tap to cancel.", consent.ANNOUNCE_S,
+                                          doing=f"Doing: {how}")
             return _hook_out("allow", reason) if ok else _hook_out("deny", "Ryan cancelled it with a tap.")
         if decision == "confirm":
             ok = await self._wait_on_ryan("confirm", f"{how}. Hold and say yes to do it.", consent.CONFIRM_S, speak=True)
@@ -1499,12 +1501,12 @@ class Plugin:
                 _hook_out("deny", "Ryan didn't say yes to the read-back, so nothing was changed.")
         return base
 
-    async def _wait_on_ryan(self, kind, text, seconds, speak=False):
+    async def _wait_on_ryan(self, kind, text, seconds, speak=False, doing="Doing it."):
         """Show (and maybe say) `text` on the caption, then wait. announce: True unless he taps the chord.
         confirm: True only if he holds the chord and says yes; silence or anything else is a no."""
         fut = asyncio.get_running_loop().create_future()
         self.pending = {"kind": kind, "fut": fut}
-        decky.logger.info("consent %s: %s", kind, text)
+        decky.logger.info("consent %s: %s (heard: %s)", kind, text, _clip(self.last_heard, 80))
         await decky.emit("claude_ptt", {"phase": "consent", "text": text})
         if speak and self.speaker.available():
             asyncio.create_task(self.speaker.say(text))
@@ -1519,7 +1521,7 @@ class Plugin:
         finally:
             self.pending = None
         decky.logger.info("consent %s -> %s", kind, "go" if ok else "stopped")
-        await decky.emit("claude_ptt", {"phase": "consent_done", "text": "Doing it." if ok else "Stopped. Nothing changed."})
+        await decky.emit("claude_ptt", {"phase": "consent_done", "text": doing if ok else "Stopped. Nothing changed."})
         return ok
 
     async def _on_request(self, rid, req):
