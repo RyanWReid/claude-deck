@@ -1,6 +1,6 @@
 /** Themes are sets of CSS variables applied to each plugin root, so switching is instant. */
 
-export type ThemeId = "claude" | "midnight" | "tokyo" | "minecraft" | "steamos";
+export type ThemeId = "claude" | "midnight" | "tokyo" | "minecraft" | "steamos" | "studio";
 
 export interface Theme {
   id: ThemeId;
@@ -72,7 +72,20 @@ export const THEMES: Theme[] = [
   },
 ];
 
-export const themeById = (id: string) => THEMES.find((t) => t.id === id) ?? THEMES[0];
+/** job 986 (Ryan 2026-12-04 4:57 PM): Box mode wears Studio's look. Values from ~/studio/brand/tokens.json `black`
+ * (v3, board A): cool black ground, white type, blue = what you tap (#5b8cff link/focus, 6.1:1 on ground), lime = what is
+ * true (a dot only, never words). Not in the Theme picker: it follows the Box switch. */
+export const STUDIO: Theme = {
+  id: "studio", name: "Studio", tag: "Box",
+  bg: "#0d0d0f", surface: "#161618", surface2: "#232326", sunken: "#111113",
+  text: "#ffffff", body: "#ececed", dim: "#bbbbbc", faint: "#8b8b8c",
+  accent: "#5b8cff", onAccent: "#0d0d0f", ok: "#c8ff2e", warn: "#ffb547", err: "#ff6b6b",
+  line: "rgba(255,255,255,0.12)", radius: 12,
+  font: "'Geist', 'IBM Plex Sans', system-ui, sans-serif", display: "'Archivo', 'Geist', system-ui, sans-serif", mono: MONO,
+};
+export const LIME = "#c8ff2e";
+
+export const themeById = (id: string) => (id === "studio" ? STUDIO : THEMES.find((t) => t.id === id) ?? THEMES[0]);
 
 /** CSS variables for a plugin root element. */
 export function themeVars(t: Theme): Record<string, string> {
@@ -105,7 +118,8 @@ export const v = (name: string) => `var(--cd-${name})`;
 const FONTS_ID = "claude-deck-fonts";
 const FONTS_URL =
   "https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,500" +
-  "&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Pixelify+Sans:wght@400;600&display=swap";
+  "&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Pixelify+Sans:wght@400;600" +
+  "&family=Geist:wght@400;500;600&family=Archivo:wdth,wght@100..125,600..800&display=swap";
 
 /** Load the theme fonts once. Offline, every stack falls back to Steam's own fonts. */
 export function installFonts(): () => void {

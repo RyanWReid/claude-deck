@@ -240,6 +240,7 @@ def _box_call(method, path, body=None, st=None, timeout=15):
         return json.loads(r.read() or b"{}")
 
 
+BRAINS = ("local", "box")
 BOX_POLL_S = 0.8
 BOX_TURN_MAX_S = 30 * 60
 BOX_LOST_S = 45   # no answer from the box this long mid-turn: say so and stop waiting
@@ -394,6 +395,9 @@ class Plugin:
 
     # --- persistence ---------------------------------------------------------
     def _load(self):
+        # job 986 (Ryan 4:56 PM): "Local" = the Deck's own Claude (default), "box" = the Studio chat session answers.
+        self.brain, self.box_context = "local", True
+        self.ctx_sid, self.ctx_last = None, 0
         try:
             with open(STATE_FILE) as f:
                 data = json.load(f)
@@ -410,6 +414,8 @@ class Plugin:
             self.chat_meta = data.get("chat_meta", {})
             self.game_threads = data.get("game_threads", True)
             self.ts_shortcut = int(data.get("ts_shortcut") or 0)  # v2: Library entry added once (appid)
+            self.brain = data.get("brain") if data.get("brain") in BRAINS else "local"
+            self.box_context = data.get("box_context", True) is not False
         except (OSError, ValueError):
             pass
 
@@ -420,7 +426,8 @@ class Plugin:
                        "mode": self.mode, "model": self.model, "theme": self.theme,
                        "voice": self.voice, "ptt": self.ptt,
                        "dictate": self.dictate, "chats": self.chats, "chat_meta": self.chat_meta,
-                       "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut}, f)
+                       "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut,
+                       "brain": self.brain, "box_context": self.box_context}, f)
         os.replace(tmp, STATE_FILE)
 
     async def repair(self, fix=True):
@@ -521,7 +528,8 @@ class Plugin:
                 "ptt": self.ptt, "dictate": self.dictate, "game_threads": self.game_threads,
                 "chat_title": self.chat_meta.get("title"), "chat_game": self.chat_meta.get("game"),
                 "ptt_label": deck_tools.chord_label(self.ptt), "dictate_label": deck_tools.chord_label(self.dictate),
-                "remote_url": self.remote_url, "account": self.info.get("account"), "tailscale": self.ts, "glance": self.glance}
+                "remote_url": self.remote_url, "account": self.info.get("account"), "tailscale": self.ts, "glance": self.glance,
+                "brain": self.brain, "box_context": self.box_context}
 
     async def send(self, prompt, context=None, screenshot=None, spoken=False):
         """Post a message. If Claude is busy it is answered next, like a chat.
@@ -541,8 +549,9 @@ class Plugin:
         await self._push("user", shown, **({"image": True} if screenshot else {}))
         # job 986 (Ryan 12-04 4:41 PM: "no context between Deck and the Studio"): when the box answers, the Studio chat's own
         # session replies (same brain, same conversation, the Deck's tools over ssh). The Deck's Claude is the offline fallback.
-        if self.ts.get("box_ok") and await self._box_send(shown, context, screenshot, spoken):
+        if self.brain == "box" and self.ts.get("box_ok") and await self._box_send(shown, context, screenshot, spoken):
             return True
+        studio = await self._studio_context() if self.brain == "local" and self.box_context else ""
         content = []
         if screenshot:
             try:
@@ -551,7 +560,7 @@ class Plugin:
                 await self._push("tool_error", f"Couldn't attach the screenshot: {e}")
         if spoken and self.voice != "off":
             context = dict(context or {}, Input=VOICE_HINT)
-        content.append({"type": "text", "text": self._with_context(shown, context)})
+        content.append({"type": "text", "text": (studio + "\n\n" if studio else "") + self._with_context(shown, context)})
         try:
             await self._ensure()
             self._write({"type": "user", "message": {"role": "user", "content": content},
@@ -1387,6 +1396,37 @@ class Plugin:
         self._save()
         return True
 
+    async def set_brain(self, brain):
+        """job 986: Local (the Deck's own Claude) or Box (the Studio chat session). Kept across restarts."""
+        if brain not in BRAINS:
+            return False
+        self.brain = brain
+        self._save()
+        await decky.emit("claude_brain", brain)
+        return True
+
+    async def set_box_context(self, on):
+        self.box_context = bool(on)
+        self._save()
+        return True
+
+    async def _studio_context(self):
+        """Local mode: a short read-only summary from the box (deckmcp /deck/context): the whole picture once per Claude
+        session, then only what is new in Studio chat. Empty when the box can't be reached (never blocks the turn)."""
+        if not self.ts.get("box_ok"):
+            return ""
+        fresh = not self.session_id or self.session_id != self.ctx_sid
+        try:
+            r = await asyncio.get_running_loop().run_in_executor(
+                None, _box_call, "GET", f"/deck/context?since={0 if fresh else self.ctx_last}", None, self.ts, 6)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.info("studio context skipped: %s", _clip(e, 160))
+            return ""
+        self.ctx_last = int(r.get("last") or self.ctx_last)
+        self.ctx_sid = self.session_id if not fresh else (self.session_id or "pending")
+        text = (r.get("text") or "").strip()
+        return f"[From the box, read-only: what Ryan and his Studio chat have been doing]\n{text}" if text else ""
+
     async def set_game_threads(self, on):
         self.game_threads = bool(on)
         self._save()
@@ -1668,6 +1708,8 @@ class Plugin:
         t = ev.get("type")
         if ev.get("session_id"):
             self.session_id = ev["session_id"]
+            if getattr(self, "ctx_sid", None) == "pending":   # job 986: the summary already went into this new session
+                self.ctx_sid = self.session_id
         if t == "stream_event":
             e = ev.get("event", {})
             if e.get("type") == "content_block_delta" and e.get("delta", {}).get("type") == "text_delta":

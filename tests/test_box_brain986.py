@@ -77,6 +77,7 @@ def plugin():
     p.speaker, p.ts, p.chat_meta, p.chats = FakeSpeaker(), {"box_ok": True, "state": "Running"}, {}, {}
     p.session_id, p.last_ev_t, p.last_heard = None, time.monotonic(), ""
     p.spoken_text = []
+    p.brain, p.box_context, p.ctx_sid, p.ctx_last = "box", True, None, 0
     p._save = lambda: None
     p._watch_entry = lambda k, t: None
     p._note_chat = lambda s, c: None
@@ -167,6 +168,43 @@ def test_lost_box_mid_turn_says_so():
     finally:
         main.asyncio.sleep = orig
     assert p.history[-1]["kind"] == "error" and "Studio chat" in p.history[-1]["text"], p.history[-1]
+
+
+def test_local_mode_pulls_studio_context_then_only_whats_new():
+    """Ryan 4:56 PM: own Claude on the Deck, still knowing what he and Studio have been doing."""
+    calls = []
+
+    def box(method, path, body=None, st=None, timeout=15):
+        calls.append(path)
+        if path.startswith("/deck/context?since=0"):
+            return {"last": 100, "text": "Running jobs: job 987 Deck scanner\n- 16:47 Ryan: So i want a scanner"}
+        if path.startswith("/deck/context"):
+            return {"last": 104, "text": "New in Studio chat since your last turn:\n- 16:57 Ryan: Hows the sdr stuff"}
+        raise AssertionError("Local mode must not send the turn to the box: " + path)
+    main._box_call = box
+    p = plugin()
+    p.brain = "local"
+    written = []
+
+    async def ensure():
+        pass
+    p._ensure = ensure
+    p._write = lambda obj: written.append(obj["message"]["content"][-1]["text"])
+
+    async def go():
+        await p.send("is the scanner done", {}, None, spoken=True)
+        p.session_id = "s1"        # the CLI reported its session; the summary already went into it
+        if p.ctx_sid == "pending":
+            p.ctx_sid = "s1"
+        await p.send("and gqrx?", {}, None, spoken=True)
+    asyncio.run(go())
+    assert calls == ["/deck/context?since=0", "/deck/context?since=100"], calls
+    assert "job 987 Deck scanner" in written[0] and "read-only" in written[0], written[0][:200]
+    assert "Hows the sdr stuff" in written[1] and "Running jobs" not in written[1], written[1][:200]
+    p.box_context = False
+    calls.clear()
+    asyncio.run(p.send("hi", {}, None))
+    assert calls == [] and "From the box" not in written[-1], (calls, written[-1][:120])
 
 
 if __name__ == "__main__":

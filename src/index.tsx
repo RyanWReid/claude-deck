@@ -38,7 +38,7 @@ import { RepairRow, SetupCard, SignInBanner, UpdateRow, onAuthEvent, pluginVersi
 import { SignInCard, installSignInBridge, pendingSignIns, qrDataUrl } from "./signin";
 import { TailscaleRow, installTailscale, useTailscaleOn } from "./tailscale";
 import { BoxJobsRow, ChatsRow, NeedsRow, installGlance, setGlance } from "./boxrows";
-import { CSS, THEMES, ThemeId, installFonts, themeById, themeVars, v } from "./theme";
+import { CSS, LIME, THEMES, ThemeId, installFonts, themeById, themeVars, v } from "./theme";
 
 type Kind = "user" | "assistant" | "tool" | "tool_error" | "done" | "error" | "info" | "perm";
 interface Entry {
@@ -142,6 +142,18 @@ let usage: Usage | null = null;
 let mode: Mode = "ask";
 let model: Model = "default";
 let theme: ThemeId = "claude";
+/** job 986: who answers. "local" = Claude on the Deck (default), "box" = the Studio chat session. Box wears Studio's look. */
+let brain: "local" | "box" = "local";
+let boxContext = true;
+const curTheme = () => themeById(brain === "box" ? "studio" : theme);
+const setBrainCall = callable<[brain: string], boolean>("set_brain");
+const setBoxContextCall = callable<[on: boolean], boolean>("set_box_context");
+function chooseBrain(b: "local" | "box") {
+  if (b === brain) return;
+  brain = b;
+  notify();
+  setBrainCall(b).catch(() => {});
+}
 let voice: Voice = "voice";
 let canSpeak = false;
 let speaking = false;
@@ -171,6 +183,8 @@ function applyState(s: State) {
   mode = s.mode ?? "ask";
   model = s.model ?? "default";
   theme = s.theme ?? "claude";
+  brain = (s as any).brain === "box" ? "box" : "local";
+  boxContext = (s as any).box_context !== false;
   voice = s.voice ?? "voice";
   canSpeak = !!s.can_speak;
   speaking = !!s.speaking;
@@ -211,7 +225,7 @@ function onEntry(entry: Entry) {
     toaster.toast({
       title: entry.kind === "error" ? "Claude hit a problem" : "Claude replied",
       body: (entry.kind === "error" ? entry.text : lastAssistant()?.text ?? entry.text).slice(0, 160),
-      icon: <Icon name="spark" size={20} stroke={2.4} color={themeById(theme).accent} />,
+      icon: <Icon name="spark" size={20} stroke={2.4} color={curTheme().accent} />,
       onClick: openChatFromToast,
     });
   }
@@ -224,7 +238,7 @@ function onAsk(ask: Ask) {
     toaster.toast({
       title: ask.kind === "question" ? "Claude has a question" : ask.kind === "plan" ? "Claude has a plan" : "Claude needs your OK",
       body: ask.kind === "question" ? ask.questions?.[0]?.question ?? "" : ask.title || ask.description || ask.summary,
-      icon: <Icon name="shield" size={20} color={themeById(theme).accent} />,
+      icon: <Icon name="shield" size={20} color={curTheme().accent} />,
       onClick: openChatFromToast,
     });
   }
@@ -399,7 +413,7 @@ function showPhoneQr(url: string) {
   const qr = qrDataUrl(url);
   const modal = showModal(
     <ModalRoot onCancel={() => modal.Close()} onEscKeypress={() => modal.Close()}>
-      <div className="cd-root" style={{ ...(themeVars(themeById(theme)) as CSSProperties), display: "flex", gap: "24px", alignItems: "center" }}>
+      <div className="cd-root" style={{ ...(themeVars(curTheme()) as CSSProperties), display: "flex", gap: "24px", alignItems: "center" }}>
         {qr && <img src={qr} style={{ width: "200px", height: "200px", imageRendering: "pixelated", background: "#fff", borderRadius: "12px", padding: "6px" }} />}
         <div>
           <div style={{ fontFamily: v("display"), fontSize: "24px", fontWeight: 500, marginBottom: "8px" }}>Continue on your phone</div>
@@ -446,7 +460,7 @@ function ChatsList({ close }: { close: () => void }) {
     listChats().then(setChats);
   }, []);
   return (
-    <div className="cd-root" style={{ ...(themeVars(themeById(theme)) as CSSProperties), display: "flex", flexDirection: "column", gap: "10px", minWidth: "560px" }}>
+    <div className="cd-root" style={{ ...(themeVars(curTheme()) as CSSProperties), display: "flex", flexDirection: "column", gap: "10px", minWidth: "560px" }}>
       <div style={{ fontFamily: v("display"), fontSize: "22px" }}>Chats</div>
       {chats === null ? (
         <div style={{ color: v("dim") }}>Loading…</div>
@@ -571,7 +585,7 @@ function menu<T extends string>(label: string, items: { id: T; label: string }[]
 
 function Root({ children, style }: { children: any; style?: CSSProperties }) {
   return (
-    <div className="cd-root" style={{ ...(themeVars(themeById(theme)) as CSSProperties), ...style }}>
+    <div className="cd-root" style={{ ...(themeVars(curTheme()) as CSSProperties), ...style }}>
       <style>{CSS}</style>
       {children}
     </div>
@@ -1219,6 +1233,40 @@ function OverGame() {
   return null;
 }
 
+/** job 986: who is answering, on the top bubble (wireframe OK'd by Ryan 2026-12-04 5:00 PM). */
+function ModeChip() {
+  const box = brain === "box";
+  return (
+    <span style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", fontWeight: 600,
+      padding: "2px 9px", borderRadius: v("r-pill"), background: v("surface2"), color: v("text") }}>
+      <span style={{ width: "6px", height: "6px", borderRadius: "3px", background: box ? LIME : v("accent") }} />
+      {box ? "Studio" : "On the Deck"}
+    </span>
+  );
+}
+
+/** job 986: the Local | Box switch, first row of the panel: one press of A, or one tap. */
+function BrainSwitch() {
+  const seg = (id: "local" | "box", label: string, sub: string) => {
+    const on = brain === id;
+    return (
+      <DialogButton className="cd-btn" onClick={() => chooseBrain(id)} aria-pressed={on}
+        style={{ flex: 1, minWidth: 0, height: "52px", padding: "0 10px", display: "flex", flexDirection: "column", alignItems: "center",
+          justifyContent: "center", gap: "1px", borderRadius: v("r-sm"), border: "none",
+          background: on ? v("accent") : "transparent", color: on ? v("on-accent") : v("dim") }}>
+        <span style={{ fontSize: "15px", fontWeight: 600, lineHeight: 1.1 }}>{label}</span>
+        <span style={{ fontSize: "11px", opacity: 0.85, lineHeight: 1.1 }}>{sub}</span>
+      </DialogButton>
+    );
+  };
+  return (
+    <Focusable flow-children="horizontal" style={{ display: "flex", gap: "4px", padding: "4px", borderRadius: v("r"), background: v("sunken"), border: `1px solid ${v("line")}` }}>
+      {seg("local", "Local", "Claude on the Deck")}
+      {seg("box", "Box", "Studio chat")}
+    </Focusable>
+  );
+}
+
 function Caption() {
   useStore();
   useEffect(pttTick);
@@ -1275,8 +1323,13 @@ function Caption() {
               {pttError}
             </div>
           )}
-          {pttQuestion && (ptt === "transcribing" || ptt === "thinking" || ptt === "answer" || ptt === "consent") && (
-            <div style={{ color: v("dim"), fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>“{pttQuestion}”</div>
+          {(ptt === "transcribing" || ptt === "thinking" || ptt === "answer" || ptt === "consent") && (
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+              <ModeChip />
+              {pttQuestion && (
+                <span style={{ color: v("dim"), fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>“{pttQuestion}”</span>
+              )}
+            </div>
           )}
           {ptt === "consent" && (
             <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
@@ -1418,7 +1471,7 @@ function onLifetime(n: { unAppID: number; bRunning: boolean }) {
   toaster.toast({
     title: `${name} closed after ${secs}s`,
     body: "Tap and Claude will find out why.",
-    icon: <Icon name="alert" size={20} color={themeById(theme).accent} />,
+    icon: <Icon name="alert" size={20} color={curTheme().accent} />,
     duration: 8000,
     onClick: () => {
       openChatFromToast();
@@ -1441,7 +1494,7 @@ async function onScreenshot() {
     toaster.toast({
       title: "Screenshot saved",
       body: "Tap to ask Claude about it.",
-      icon: <Icon name="capture" size={20} color={themeById(theme).accent} />,
+      icon: <Icon name="capture" size={20} color={curTheme().accent} />,
       duration: 6000,
       onClick: () => {
         shot = path;
@@ -1468,7 +1521,7 @@ async function onBattery(b: { flLevel?: number; nSecondsRemaining?: number }) {
   toaster.toast({
     title: `Battery ${pct}%${mins ? ` · about ${mins} min left` : ""}`,
     body: "Tap and Claude will stretch it for this game.",
-    icon: <Icon name="gauge" size={20} color={themeById(theme).accent} />,
+    icon: <Icon name="gauge" size={20} color={curTheme().accent} />,
     duration: 8000,
     onClick: () => {
       openChatFromToast();
@@ -1545,7 +1598,7 @@ const SHARED_WITH_GAMES = new Set(["viewmenu", "l3r3", "pads"]);
 async function recordChord(role: "ask" | "dictate") {
   const modal = showModal(
     <ModalRoot bAllowFullSize={false} onCancel={() => modal.Close()}>
-      <div className="cd-root" style={{ ...(themeVars(themeById(theme)) as CSSProperties), display: "flex", gap: "18px", alignItems: "center" }}>
+      <div className="cd-root" style={{ ...(themeVars(curTheme()) as CSSProperties), display: "flex", gap: "18px", alignItems: "center" }}>
         <span style={{ color: v("accent") }}>
           <Icon name="gamepad" size={40} />
         </span>
@@ -1678,12 +1731,14 @@ function Panel() {
         <Stack gap={14} style={{ padding: "4px 0 8px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
             <Spark size={20} busy={running} />
-            <span style={{ fontFamily: v("display"), fontSize: "20px", fontWeight: 500, flex: 1 }}>Claude</span>
+            <span style={{ fontFamily: v("display"), fontSize: "20px", fontWeight: brain === "box" ? 800 : 500, flex: 1 }}>{brain === "box" ? "Studio" : "Claude"}</span>
             <span style={{ fontSize: "12px", color: v("dim"), display: "flex", alignItems: "center", gap: "6px" }}>
               <span style={{ width: "7px", height: "7px", borderRadius: "4px", background: dot }} />
               {status}
             </span>
           </div>
+
+          <BrainSwitch />
 
           <SetupCard />
 
@@ -1795,6 +1850,19 @@ function Panel() {
 
       <PanelSection title="Settings">
         <PanelSectionRow>
+          <ToggleField
+            label="Studio context"
+            description={brain === "box" ? "Box mode already shares the Studio chat." : "Before it answers, read what you and Studio chat have been doing (from the box, read only)."}
+            checked={brain === "box" || boxContext}
+            disabled={brain === "box"}
+            onChange={(on) => {
+              boxContext = on;
+              notify();
+              setBoxContextCall(on).catch(() => {});
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
           <DropdownItem
             label="Model"
             description={modelInfo(model).desc}
@@ -1863,6 +1931,7 @@ function Panel() {
         <PanelSectionRow>
           <DropdownItem
             label="Theme"
+            description={brain === "box" ? "Box mode wears Studio's look; this is Local's." : undefined}
             rgOptions={THEMES.map((t) => ({ data: t.id, label: `${t.name} · ${t.tag}` }))}
             selectedOption={theme}
             onChange={(o) => chooseTheme(o.data)}
