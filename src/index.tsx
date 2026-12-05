@@ -1265,8 +1265,7 @@ function BrainSwitch() {
         style={{ flex: 1, minWidth: 0, height: "52px", padding: "0 10px", display: "flex", flexDirection: "column", alignItems: "center",
           justifyContent: "center", gap: "1px", borderRadius: v("r-sm"), border: "none",
           background: on ? v("accent") : "transparent", color: on ? v("on-accent") : v("dim") }}>
-        <span style={{ fontSize: "15px", fontWeight: 600, lineHeight: 1.1 }}>{label}</span>
-        <span style={{ fontSize: "11px", opacity: 0.85, lineHeight: 1.1 }}>{sub}</span>
+        <span style={{ fontSize: "15px", fontWeight: 600, lineHeight: 1.15, textAlign: "center" }} title={sub}>{label}</span>
       </DialogButton>
     );
   };
