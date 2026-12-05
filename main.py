@@ -251,22 +251,6 @@ BOX_TURN_MAX_S = 30 * 60
 BOX_LOST_S = 45   # no answer from the box this long mid-turn: say so and stop waiting
 
 
-async def _record_on_box(question, answer, game="", st=None):
-    """POST one Deck turn to the box (deckmcp /deck/turn), through tailscaled's local proxy (userspace
-    Tailscale has no tunnel). Off the tailnet this just fails quietly."""
-    import urllib.request
-
-    def post():
-        req = urllib.request.Request(BOX + "/deck/turn", method="POST", headers={"Content-Type": "application/json"},
-                                     data=json.dumps({"question": question[:2000], "answer": answer[:4000], "game": game}).encode())
-        with tailnet.opener(st or {}, _ssl()).open(req, timeout=8) as r:
-            return r.status
-    try:
-        await asyncio.get_running_loop().run_in_executor(None, post)
-    except Exception as e:  # noqa: BLE001
-        decky.logger.info("box record skipped: %s", _clip(e, 160))
-
-
 def _hook_out(decision, reason):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                    "permissionDecision": decision, "permissionDecisionReason": reason}}
@@ -378,7 +362,7 @@ class Plugin:
         self.last_ev_t = time.monotonic()
         self.offered_turn = None   # the turn the "Start fresh?" offer was made for (once per turn)
         self.offer_action = "fresh"  # job 988: what A does while an offer is up: "fresh" or "offline"
-        self.offline_msgs = []       # job 988: the Offline conversation (kept short)
+        self.offline_msgs = getattr(self, "offline_msgs", [])  # job 988: the Offline conversation (kept short, saved)
         self.studio_summary = getattr(self, "studio_summary", "")  # job 988: last Studio summary read online (saved), for Offline
         self.recent_steps = []
         self.hang_task = asyncio.create_task(self._hang_watch())
@@ -424,7 +408,8 @@ class Plugin:
             self.ts_shortcut = int(data.get("ts_shortcut") or 0)  # v2: Library entry added once (appid)
             self.brain = data.get("brain") if data.get("brain") in BRAINS else "local"
             self.box_context = data.get("box_context", True) is not False
-            self.studio_summary = str(data.get("studio_summary") or "")[-2500:]  # job 988: Offline keeps it across restarts
+            self.studio_summary = str(data.get("studio_summary") or "")[-2500:]
+            self.offline_msgs = [m for m in data.get("offline_msgs") or [] if isinstance(m, dict)][-12:]  # job 988: Offline keeps it across restarts
         except (OSError, ValueError):
             pass
 
@@ -437,7 +422,8 @@ class Plugin:
                        "dictate": self.dictate, "chats": self.chats, "chat_meta": self.chat_meta,
                        "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut,
                        "brain": self.brain, "box_context": self.box_context,
-                       "studio_summary": getattr(self, "studio_summary", "")}, f)
+                       "studio_summary": getattr(self, "studio_summary", ""),
+                       "offline_msgs": getattr(self, "offline_msgs", [])[-12:]}, f)
         os.replace(tmp, STATE_FILE)
 
     async def repair(self, fix=True):
@@ -562,11 +548,16 @@ class Plugin:
         self.turn_question = (getattr(self, "turn_question", None) or [])[-3:] + [shown]
         self.last_game = str((context or {}).get("Running game", ""))[:120]
         self._note_chat(shown, context)
-        await self._push("user", shown, **({"image": True} if screenshot else {}))
+        where = "box" if self.brain == "box" and self.ts.get("box_ok") else "offline" if self.brain == "offline" else "local"
+        await self._push("user", shown, brain=where, **({"image": True} if screenshot else {}))
+        entry = self.history[-1] if self.history else {}
         # job 986 (Ryan 12-04 4:41 PM: "no context between Deck and the Studio"): when the box answers, the Studio chat's own
         # session replies (same brain, same conversation, the Deck's tools over ssh). The Deck's Claude is the offline fallback.
         if self.brain == "box" and self.ts.get("box_ok") and await self._box_send(shown, context, screenshot, spoken):
             return True
+        if where == "box":   # the box didn't take it: the Deck's Claude answers, and the turn says so
+            entry["brain"] = "local"
+            await decky.emit("claude_chat", None)
         if self.brain == "offline":
             await self._offline_send(shown, context, spoken)
             return True
@@ -619,6 +610,7 @@ class Plugin:
             text, stats = await asyncio.to_thread(offline.chat, [{"role": "system", "content": sys_txt}] + self.offline_msgs)
             decky.logger.info("offline reply: %s", stats)
             self.offline_msgs.append({"role": "assistant", "content": text})
+            self._save()
             tts = self.voice == "always" or (self.voice == "voice" and spoken)
             await self._push("assistant", text or "(no answer)")
             if tts and text:
@@ -1842,8 +1834,7 @@ class Plugin:
             elif sub == "api_retry":
                 await decky.emit("claude_notice", f"Retrying… ({ev.get('error') or 'busy'})")
         elif t == "result":
-            if self.turn_text and self.turn_question:  # v2: the turn goes into Studio's "Steam Deck" thread
-                asyncio.create_task(_record_on_box(" / ".join(self.turn_question), "\n\n".join(self.turn_text), self.last_game, self.ts))
+            # job 988 (Ryan 5:57 PM): Local and Offline turns stay on the Deck. Only Box turns reach Studio chat (/deck/say).
             self.turn_question = []
             self.turn_active = False
             self.turn_spoken = False

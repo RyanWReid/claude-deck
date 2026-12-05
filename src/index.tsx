@@ -49,6 +49,7 @@ interface Entry {
   image?: boolean;
   ok?: boolean;
   ts: number;
+  brain?: string;  // job 988: where a Deck turn went: local / box / offline
 }
 
 interface UsageWindow {
@@ -786,6 +787,17 @@ function StepsRow({ items, live }: { items: Entry[]; live: boolean }) {
   );
 }
 
+/** job 988 (Ryan 5:57 PM): every Deck turn says where it went. Only "Studio" turns are in Studio chat. */
+const WHERE: Record<string, string> = { local: "Claude on the Deck", box: "Studio chat", offline: "Offline on the Deck" };
+function WhereChip({ brain }: { brain: string }) {
+  return (
+    <span style={{ alignSelf: "flex-start", fontSize: "11px", fontWeight: 600, color: v("dim"), display: "inline-flex", alignItems: "center", gap: "5px" }}>
+      <span style={{ width: "5px", height: "5px", borderRadius: "3px", background: brain === "box" ? LIME : v("accent") }} />
+      {WHERE[brain] ?? brain}
+    </span>
+  );
+}
+
 function UserBubble({ e }: { e: Entry }) {
   return (
     <Focusable onActivate={() => {}} className="cd-msg" style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -808,7 +820,10 @@ function UserBubble({ e }: { e: Entry }) {
             <Icon name="capture" size={15} />
           </span>
         )}
-        {e.text}
+        <span style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          {e.brain && <WhereChip brain={e.brain} />}
+          {e.text}
+        </span>
       </div>
     </Focusable>
   );

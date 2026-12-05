@@ -128,6 +128,50 @@ def test_limit_error_offers_offline_and_A_switches():
     assert started, "the model is warmed up on the switch"
 
 
+def test_local_and_offline_turns_never_reach_studio_chat():
+    """Ryan 5:57 PM: "Only if Deck has selected Box do Box chats go to here." Local/Offline make no box write."""
+    calls = []
+    main._box_call = lambda method, path, body=None, st=None, timeout=15: calls.append((method, path)) or {}
+    opened = []
+    real_open = main.urllib.request.urlopen if hasattr(main, "urllib") else None
+    main.tailnet.opener = lambda *a, **k: type("O", (), {"open": lambda self, req, timeout=0: opened.append(req.full_url)})()
+    p = plugin()
+    p.brain, p.inflight, p.running = "local", 1, True
+    p.turn_text, p.turn_question, p.last_game = ["The radio job is building."], ["what is the radio job doing"], ""
+
+    async def go():
+        await p._handle({"type": "result", "subtype": "success", "duration_ms": 1200})
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+    assert not any("/deck/" in u for u in opened), opened
+    assert not calls, calls
+    assert not hasattr(main, "_record_on_box"), "the copy-into-Studio path is gone"
+    assert real_open is None or True
+
+
+def test_each_deck_turn_says_where_it_went_and_offline_is_saved():
+    serve()
+    p = plugin()
+
+    async def no_local():
+        pass
+    p._ensure = no_local
+    p._write = lambda obj: None
+    saved = []
+    p._save = lambda: saved.append(list(p.offline_msgs))
+
+    async def go():
+        await p.send("offline question", {}, None, spoken=False)
+        p.brain = "local"
+        await p.send("local question", {}, None, spoken=False)
+        p.brain, p.ts = "box", {"box_ok": False}
+        await p.send("box is down", {}, None, spoken=False)
+    asyncio.run(go())
+    users = [(h["text"], h.get("brain")) for h in p.history if h["kind"] == "user"]
+    assert users == [("offline question", "offline"), ("local question", "local"), ("box is down", "local")], users
+    assert saved and saved[-1][-1]["role"] == "assistant", "the Offline thread is saved on the Deck"
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
