@@ -1104,9 +1104,14 @@ let pttError = "";
 let pttStep = "";
 let pttFrom = 0; // history length when the question was sent; the answer is what comes after
 let pttHide: ReturnType<typeof setTimeout> | null = null;
+/** job 986: seconds since the question went out, shown like Studio's loader ("Running… 13 s" / "<step> 31 s"). */
+let pttT0 = 0;
+let pttTimer: ReturnType<typeof setInterval> | null = null;
 
 function pttSet(phase: PttPhase, hideAfterMs?: number) {
   if ((phase === "idle") !== (ptt === "idle")) captionState(phase !== "idle").catch(() => {});
+  if (phase === "thinking" && !pttTimer) pttTimer = setInterval(notify, 1000);
+  if (phase !== "thinking" && pttTimer) (clearInterval(pttTimer), (pttTimer = null));
   ptt = phase;
   if (pttHide) clearTimeout(pttHide);
   pttHide = hideAfterMs ? setTimeout(() => pttSet("idle"), hideAfterMs) : null;
@@ -1151,9 +1156,14 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
   } else if (ev.phase === "error") {
     pttError = ev.text || "Something went wrong";
     pttSet("error", 6000);
+  } else if (ev.phase === "step") {
+    // job 986: the step Studio's session is running now (the same line as Studio's loader pill)
+    pttStep = ev.text || "";
+    if (ptt === "thinking") notify();
   } else if (ev.phase === "heard" && ev.text) {
     pttQuestion = ev.text;
     pttStep = "";
+    pttT0 = Date.now();
     pttFrom = history.length;
     pttSet("thinking");
     const inGame = !!Router.MainRunningApp;
@@ -1274,7 +1284,12 @@ function Caption() {
               {pttError}
             </div>
           )}
-          {ptt === "thinking" && !needsYou && <div style={{ color: v("body"), fontSize: "15px" }}>{notice || pttStep || "Thinking"}</div>}
+          {ptt === "thinking" && !needsYou && (
+            <div style={{ color: v("body"), fontSize: "15px", display: "flex", gap: "10px", alignItems: "baseline" }}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{notice || pttStep || "Running…"}</span>
+              {pttT0 > 0 && <span style={{ color: v("dim"), flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>{Math.max(0, Math.round((Date.now() - pttT0) / 1000))} s</span>}
+            </div>
+          )}
           {needsYou && (
             <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
               <Icon name="shield" size={16} />

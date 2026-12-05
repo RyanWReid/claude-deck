@@ -231,6 +231,20 @@ def _ssl():
     return ssl.create_default_context()
 
 
+def _box_call(method, path, body=None, st=None, timeout=15):
+    """job 986: one JSON call to the box's Deck door (deckmcp), through tailscaled's local proxy."""
+    import urllib.request
+    req = urllib.request.Request(BOX + path, method=method, headers={"Content-Type": "application/json"},
+                                 data=json.dumps(body).encode() if body is not None else None)
+    with tailnet.opener(st or {}, _ssl()).open(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+BOX_POLL_S = 0.8
+BOX_TURN_MAX_S = 30 * 60
+BOX_LOST_S = 45   # no answer from the box this long mid-turn: say so and stop waiting
+
+
 async def _record_on_box(question, answer, game="", st=None):
     """POST one Deck turn to the box (deckmcp /deck/turn), through tailscaled's local proxy (userspace
     Tailscale has no tunnel). Off the tailnet this just fails quietly."""
@@ -525,6 +539,10 @@ class Plugin:
         self.last_game = str((context or {}).get("Running game", ""))[:120]
         self._note_chat(shown, context)
         await self._push("user", shown, **({"image": True} if screenshot else {}))
+        # job 986 (Ryan 12-04 4:41 PM: "no context between Deck and the Studio"): when the box answers, the Studio chat's own
+        # session replies (same brain, same conversation, the Deck's tools over ssh). The Deck's Claude is the offline fallback.
+        if self.ts.get("box_ok") and await self._box_send(shown, context, screenshot, spoken):
+            return True
         content = []
         if screenshot:
             try:
@@ -547,6 +565,101 @@ class Plugin:
             decky.logger.exception("send failed")
             await self._push("error", _clip(e, 400) if "Claude" in str(e) else f"Couldn't reach Claude: {_clip(e, 400)}")
         return True
+
+    async def _box_send(self, shown, context, screenshot, spoken):
+        """POST the turn to the box (deckmcp /deck/say -> the Studio chat session) and follow its reply. False = not sent."""
+        ctx = {k: v for k, v in (context or {}).items() if v not in (None, "") and k not in ("Input", "Running game")}
+        if bat := deck_tools.battery():
+            ctx["Battery"] = bat
+        body = {"text": shown, "spoken": bool(spoken), "game": self.last_game,
+                "context": "; ".join(f"{k}: {v}" for k, v in ctx.items())[:600]}
+        if screenshot:
+            try:
+                body["image"] = (await _image_block(screenshot))["source"]
+            except OSError as e:
+                await self._push("tool_error", f"Couldn't attach the screenshot: {e}")
+        try:
+            r = await asyncio.get_running_loop().run_in_executor(None, _box_call, "POST", "/deck/say", body, self.ts, 20)
+            mid = int(r.get("mid") or 0)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.info("box say failed, answering on the Deck: %s", _clip(e, 200))
+            return False
+        if mid <= 0:
+            return False
+        decky.logger.info("box turn %s: %s", mid, _clip(shown, 120))
+        if spoken:
+            self.last_heard = shown
+        self.inflight += 1
+        await self._set_running(True)
+        asyncio.create_task(self._box_follow(mid, bool(spoken)))
+        return True
+
+    async def _box_follow(self, mid, spoken):
+        """Poll the box for the Studio session's reply to `mid` and show it like a local turn: tool rows + the step on the
+        caption while it works, the text as it completes (spoken when voice is on), then done."""
+        loop = asyncio.get_running_loop()
+        t0 = time.time()
+        self.turn_active, self.turn_t0, self.last_ev_t = True, t0, time.monotonic()
+        tts = self.voice == "always" or (self.voice == "voice" and spoken)
+        if tts and not self.tts_on:
+            self.tts_on, self.tts_buf, self.tts_code = True, "", False
+            await self.speaker.begin()
+            await decky.emit("claude_speaking", True)
+        seen, step, last_ok, r = 0, None, time.time(), {}
+        while time.time() - t0 < BOX_TURN_MAX_S:
+            try:
+                r = await loop.run_in_executor(None, _box_call, "GET", f"/deck/reply?mid={mid}", None, self.ts, 10)
+                last_ok = time.time()
+            except Exception as e:  # noqa: BLE001
+                if time.time() - last_ok > BOX_LOST_S:
+                    r = {"state": "lost", "err": _clip(e, 160)}
+                    break
+                await asyncio.sleep(2)
+                continue
+            st, parts = r.get("state"), r.get("parts") or []
+            final = st in ("done", "error", "gone")
+            upto = len(parts) if final else max(seen, len(parts) - 1)   # a part is complete once a later one exists
+            for p in parts[seen:upto]:
+                if p.get("t") == "text" and (p.get("md") or "").strip():
+                    md = p["md"].strip()
+                    self.turn_text.append(md)
+                    await self._push("assistant", md)
+                    if self.tts_on:
+                        self._tts_stream(md + "\n", flush=True)
+                elif p.get("t") == "tool":
+                    await self._push("tool", p.get("label") or "Working", name="box")
+            seen = max(seen, upto)
+            now = next((p.get("label") for p in reversed(parts) if p.get("t") == "tool" and p.get("status") == "run"), None)
+            if st in ("queued", "waiting"):
+                now = "Waiting for Studio's last reply to finish"
+            elif st == "streaming" and not now:
+                now = ""
+            if now is not None and now != step:   # the caption follows Studio's loader: the step that is running now
+                step = now
+                await decky.emit("claude_ptt", {"phase": "step", "text": now})
+            if parts or st == "streaming":
+                self.last_ev_t = time.monotonic()
+            if final:
+                break
+            await asyncio.sleep(BOX_POLL_S)
+        self.inflight = max(0, self.inflight - 1)
+        self.turn_active, self.turn_spoken, self.turn_question, self.turn_text = False, False, [], []
+        if self.tts_on:
+            self._tts_stream("", flush=True)
+            self.tts_on = False
+            asyncio.create_task(self._tts_finish())
+        st = r.get("state")
+        if st == "done":
+            secs = time.time() - t0
+            await self._push("done", f"{secs:.0f}s" if secs >= 1 else "")
+        elif st == "lost":
+            await self._push("error", "Lost the box mid-reply. The answer will be in Studio chat.")
+        elif st == "error":
+            await self._push("error", "Studio's reply stopped with an error. It's in Studio chat.")
+        else:
+            await self._push("info", "Still working in Studio. The answer will be in Studio chat.")
+        if self.inflight == 0:
+            await self._set_running(False)
 
     def _with_context(self, prompt, context):
         context = dict(context or {})
