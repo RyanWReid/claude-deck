@@ -379,7 +379,7 @@ class Plugin:
         self.offered_turn = None   # the turn the "Start fresh?" offer was made for (once per turn)
         self.offer_action = "fresh"  # job 988: what A does while an offer is up: "fresh" or "offline"
         self.offline_msgs = []       # job 988: the Offline conversation (kept short)
-        self.studio_summary = ""     # job 988: the last Studio summary read while online, for Offline
+        self.studio_summary = getattr(self, "studio_summary", "")  # job 988: last Studio summary read online (saved), for Offline
         self.recent_steps = []
         self.hang_task = asyncio.create_task(self._hang_watch())
         self.chords = deck_tools.ChordWatcher(self._ptt_down, self._ptt_up, decky.logger.info)
@@ -424,6 +424,7 @@ class Plugin:
             self.ts_shortcut = int(data.get("ts_shortcut") or 0)  # v2: Library entry added once (appid)
             self.brain = data.get("brain") if data.get("brain") in BRAINS else "local"
             self.box_context = data.get("box_context", True) is not False
+            self.studio_summary = str(data.get("studio_summary") or "")[-2500:]  # job 988: Offline keeps it across restarts
         except (OSError, ValueError):
             pass
 
@@ -435,7 +436,8 @@ class Plugin:
                        "voice": self.voice, "ptt": self.ptt,
                        "dictate": self.dictate, "chats": self.chats, "chat_meta": self.chat_meta,
                        "game_threads": self.game_threads, "ts_shortcut": self.ts_shortcut,
-                       "brain": self.brain, "box_context": self.box_context}, f)
+                       "brain": self.brain, "box_context": self.box_context,
+                       "studio_summary": getattr(self, "studio_summary", "")}, f)
         os.replace(tmp, STATE_FILE)
 
     async def repair(self, fix=True):
@@ -1500,6 +1502,8 @@ class Plugin:
             self.studio_summary = text
         elif text:
             self.studio_summary = (self.studio_summary + "\n" + text)[-2500:]
+        if text:
+            self._save()
         return f"[From the box, read-only: what Ryan and his Studio chat have been doing]\n{text}" if text else ""
 
     async def set_game_threads(self, on):
