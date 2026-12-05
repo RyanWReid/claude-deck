@@ -14,6 +14,7 @@ import deck_tools  # noqa: E402
 import consent  # noqa: E402  (v2: spoken ask = yes, saves first)
 import tailnet  # noqa: E402  (v2: Tailscale status, Library toggle, proxy to the box)
 import repair  # noqa: E402  (job 973: Repair button + auto repair after a SteamOS/Decky update)
+import offline  # noqa: E402  (job 988: the small model on the Deck, no Claude, no internet)
 
 HOME = decky.DECKY_USER_HOME
 OAUTH_TOKEN_FILE = f"{HOME}/.local/state/claude-deck/secrets/oauth_token"
@@ -110,7 +111,11 @@ _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@
 # Start fresh (job 973, Ryan 2026-12-04 1:06 AM): said or typed, these start a clean chat; the old one stays in Chats.
 # "dart/art/star fresh": what Whisper heard on the real Deck when the first sound was clipped
 FRESH_RE = re.compile(r"^\W*(new chat|(start|dart|art|star) (a )?fresh( chat)?|fresh start|start over|reset( the)?( chat)?)\W*$", re.I)
-REFUSE_RE = re.compile(r"^(I can't|I cannot|I'm not able to|I am not able to|I won't|Sorry, I can't)\b", re.I)
+REFUSE_RE = re.compile(r"^(Sorry, )?(I can't|I cannot|I'm not able to|I am not able to|I won't) (help|do|assist|comply|"
+                       r"continue|provide|share|give|create|write|make|take part|engage)\b", re.I)
+# job 988: when Claude can't answer (limit hit, signed out, no internet) the caption offers Offline instead of failing.
+LIMIT_RE = re.compile(r"usage limit|rate.?limit|limit reached|over its limit|out of (extra )?usage|credit balance|"
+                      r"signed out|no internet|ENOTFOUND|EAI_AGAIN|getaddrinfo", re.I)
 HANG_S = 120      # a turn with no event for this long counts as stuck
 LOOP_REPEATS = 3  # the same step this many times in a row counts as a loop
 FRESH_BUTTON = "m:80:0"  # the A button, listened for only while "Start fresh?" is on the caption
@@ -240,7 +245,7 @@ def _box_call(method, path, body=None, st=None, timeout=15):
         return json.loads(r.read() or b"{}")
 
 
-BRAINS = ("local", "box")
+BRAINS = ("local", "box", "offline")
 BOX_POLL_S = 0.8
 BOX_TURN_MAX_S = 30 * 60
 BOX_LOST_S = 45   # no answer from the box this long mid-turn: say so and stop waiting
@@ -372,6 +377,9 @@ class Plugin:
         self.repair_task = asyncio.create_task(self._repair_after_update())
         self.last_ev_t = time.monotonic()
         self.offered_turn = None   # the turn the "Start fresh?" offer was made for (once per turn)
+        self.offer_action = "fresh"  # job 988: what A does while an offer is up: "fresh" or "offline"
+        self.offline_msgs = []       # job 988: the Offline conversation (kept short)
+        self.studio_summary = ""     # job 988: the last Studio summary read while online, for Offline
         self.recent_steps = []
         self.hang_task = asyncio.create_task(self._hang_watch())
         self.chords = deck_tools.ChordWatcher(self._ptt_down, self._ptt_up, decky.logger.info)
@@ -470,14 +478,17 @@ class Plugin:
         await decky.emit("claude_ptt", {"phase": "fresh", "text": f"Fresh chat. {link[0].upper() + link[1:]}."})
         return True
 
-    async def _offer_fresh(self, why):
-        """On an error, refusal, loop or hang: the caption asks "Start fresh?" and A says yes for a few seconds."""
+    async def _offer_fresh(self, why, action="fresh"):
+        """On an error, refusal, loop or hang: the caption asks "Start fresh?" and A says yes for a few seconds.
+        job 988: on a limit / sign-out / no-internet error it offers Offline instead (action "offline")."""
         turn = len(getattr(self, "turn_question", None) or [])
         if self.offered_turn == turn:
             return
         self.offered_turn = turn
+        self.offer_action = action
         self.chords.bindings["fresh"] = FRESH_BUTTON
-        await decky.emit("claude_ptt", {"phase": "offer_fresh", "text": f"{why} Start fresh? Press A"})
+        ask = "Switch to Offline? Press A" if action == "offline" else "Start fresh? Press A"
+        await decky.emit("claude_ptt", {"phase": "offer_fresh", "text": f"{why} {ask}"})
         await asyncio.sleep(FRESH_OFFER_S)
         if self.chords.bindings.get("fresh") == FRESH_BUTTON:
             self.chords.bindings.pop("fresh", None)
@@ -495,7 +506,10 @@ class Plugin:
             self.recent_steps = (self.recent_steps + [text])[-LOOP_REPEATS:]
             if len(self.recent_steps) == LOOP_REPEATS and len(set(self.recent_steps)) == 1:
                 why = "Looks stuck in a loop."
-        if why:
+        lim = kind == "error" or (kind == "assistant" and len(text or "") < 200)   # the CLI prints "...limit reached" as a reply
+        if getattr(self, "brain", "local") != "offline" and lim and LIMIT_RE.search(text or "") and offline.installed():
+            asyncio.create_task(self._offer_fresh(_clip(text, 90), "offline"))
+        elif why:
             asyncio.create_task(self._offer_fresh(why))
 
     async def _hang_watch(self):
@@ -551,6 +565,9 @@ class Plugin:
         # session replies (same brain, same conversation, the Deck's tools over ssh). The Deck's Claude is the offline fallback.
         if self.brain == "box" and self.ts.get("box_ok") and await self._box_send(shown, context, screenshot, spoken):
             return True
+        if self.brain == "offline":
+            await self._offline_send(shown, context, spoken)
+            return True
         studio = await self._studio_context() if self.brain == "local" and self.box_context else ""
         content = []
         if screenshot:
@@ -574,6 +591,51 @@ class Plugin:
             decky.logger.exception("send failed")
             await self._push("error", _clip(e, 400) if "Claude" in str(e) else f"Couldn't reach Claude: {_clip(e, 400)}")
         return True
+
+    async def _offline_send(self, shown, context, spoken):
+        """job 988: answer with the small model on the Deck (no Claude, no internet). Spoken like any reply."""
+        self.inflight += 1
+        await self._set_running(True)
+        t0 = time.time()
+        try:
+            if not offline.installed():
+                await self._push("error", "Offline isn't set up on this Deck yet.")
+                return
+            if not await asyncio.to_thread(offline.ready):
+                await decky.emit("claude_ptt", {"phase": "step", "text": f"Starting {offline.MODEL_NAME} on the Deck"})
+                if not await offline.start():
+                    await self._push("error", "The offline model didn't start. It's in the Decky log.")
+                    return
+            await decky.emit("claude_ptt", {"phase": "step", "text": f"Thinking on the Deck ({offline.MODEL_NAME})"})
+            ctx = {k: v for k, v in (context or {}).items() if v not in (None, "") and k != "Input"}
+            sys_txt = offline.SYSTEM + ("\n" + VOICE_HINT if spoken and self.voice != "off" else "")
+            if ctx:
+                sys_txt += "\nDeck right now: " + "; ".join(f"{k}: {v}" for k, v in ctx.items())[:600]
+            if self.studio_summary:
+                sys_txt += "\n\nThe last Studio summary read while online (may be out of date):\n" + self.studio_summary[:2500]
+            self.offline_msgs = (self.offline_msgs + [{"role": "user", "content": shown}])[-offline.HISTORY:]
+            text, stats = await asyncio.to_thread(offline.chat, [{"role": "system", "content": sys_txt}] + self.offline_msgs)
+            decky.logger.info("offline reply: %s", stats)
+            self.offline_msgs.append({"role": "assistant", "content": text})
+            tts = self.voice == "always" or (self.voice == "voice" and spoken)
+            await self._push("assistant", text or "(no answer)")
+            if tts and text:
+                self.tts_on, self.tts_buf, self.tts_code = True, "", False
+                await self.speaker.begin()
+                await decky.emit("claude_speaking", True)
+                self._tts_stream(text + "\n", flush=True)
+                self._tts_stream("", flush=True)
+                self.tts_on = False
+                asyncio.create_task(self._tts_finish())
+            secs = time.time() - t0
+            await self._push("done", f"{secs:.0f}s · {stats.get('tok_s')} tok/s offline")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("offline turn failed")
+            await self._push("error", f"Offline answer failed: {_clip(e, 200)}")
+        finally:
+            self.inflight = max(0, self.inflight - 1)
+            if self.inflight == 0:
+                await self._set_running(False)
 
     async def _box_send(self, shown, context, screenshot, spoken):
         """POST the turn to the box (deckmcp /deck/say -> the Studio chat session) and follow its reply. False = not sent."""
@@ -1157,8 +1219,13 @@ class Plugin:
 
     # --- hold-to-talk from anywhere ------------------------------------------------
     async def _ptt_down(self, role="ask"):
-        if role == "fresh":  # A while "Start fresh?" is on the caption
-            await self.start_fresh("A on the caption")
+        if role == "fresh":  # A while "Start fresh?" (or job 988 "Switch to Offline?") is on the caption
+            self.chords.bindings.pop("fresh", None)
+            if self.offer_action == "offline":
+                await self.set_brain("offline")
+                await decky.emit("claude_ptt", {"phase": "fresh", "text": "Offline now. Ask again."})
+            else:
+                await self.start_fresh("A on the caption")
             return
         pend = self.pending
         if role == "ask" and pend and pend["kind"] == "announce":
@@ -1400,9 +1467,13 @@ class Plugin:
         """job 986: Local (the Deck's own Claude) or Box (the Studio chat session). Kept across restarts."""
         if brain not in BRAINS:
             return False
-        self.brain = brain
+        was, self.brain = self.brain, brain
         self._save()
         await decky.emit("claude_brain", brain)
+        if brain == "offline" and was != "offline":
+            asyncio.create_task(offline.start())   # warm it up so the first answer doesn't wait on the load
+        elif was == "offline" and brain != "offline":
+            asyncio.create_task(offline.stop())    # give Kali and the radio their memory back
         return True
 
     async def set_box_context(self, on):
@@ -1425,6 +1496,10 @@ class Plugin:
         self.ctx_last = int(r.get("last") or self.ctx_last)
         self.ctx_sid = self.session_id if not fresh else (self.session_id or "pending")
         text = (r.get("text") or "").strip()
+        if fresh and text:
+            self.studio_summary = text
+        elif text:
+            self.studio_summary = (self.studio_summary + "\n" + text)[-2500:]
         return f"[From the box, read-only: what Ryan and his Studio chat have been doing]\n{text}" if text else ""
 
     async def set_game_threads(self, on):

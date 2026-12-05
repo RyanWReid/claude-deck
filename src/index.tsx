@@ -142,13 +142,17 @@ let usage: Usage | null = null;
 let mode: Mode = "ask";
 let model: Model = "default";
 let theme: ThemeId = "claude";
-/** job 986: who answers. "local" = Claude on the Deck (default), "box" = the Studio chat session. Box wears Studio's look. */
-let brain: "local" | "box" = "local";
+/** job 986: who answers. "local" = Claude on the Deck (default), "box" = the Studio chat session. Box wears Studio's look.
+ * job 988: "offline" = the small model on the Deck (no Claude, no internet); its own neutral look. */
+type Brain = "local" | "box" | "offline";
+let brain: Brain = "local";
 let boxContext = true;
-const curTheme = () => themeById(brain === "box" ? "studio" : theme);
+const curTheme = () => themeById(brain === "box" ? "studio" : brain === "offline" ? "offline" : theme);
+const BRAIN_NAME: Record<Brain, string> = { local: "Claude", box: "Studio", offline: "Offline" };
+const asBrain = (b: any): Brain => (b === "box" || b === "offline" ? b : "local");
 const setBrainCall = callable<[brain: string], boolean>("set_brain");
 const setBoxContextCall = callable<[on: boolean], boolean>("set_box_context");
-function chooseBrain(b: "local" | "box") {
+function chooseBrain(b: Brain) {
   if (b === brain) return;
   brain = b;
   notify();
@@ -183,7 +187,7 @@ function applyState(s: State) {
   mode = s.mode ?? "ask";
   model = s.model ?? "default";
   theme = s.theme ?? "claude";
-  brain = (s as any).brain === "box" ? "box" : "local";
+  brain = asBrain((s as any).brain);
   boxContext = (s as any).box_context !== false;
   voice = s.voice ?? "voice";
   canSpeak = !!s.can_speak;
@@ -256,6 +260,7 @@ const handlers: [string, (x: any) => void][] = [
   ["claude_mode", (m: Mode) => ((mode = m), notify())],
   ["claude_model", (m: Model) => ((model = m), notify())],
   ["claude_speaking", (on: boolean) => ((speaking = on), notify())],
+  ["claude_brain", (b: string) => ((brain = asBrain(b)), notify())],  // job 988: a switch made by the backend (A on an offer)
   ["claude_ptt", (e: any) => onPtt(e)],
   ["claude_chat", () => getState().then((st) => (applyState(st), (streaming = ""), notify()))],
   ["claude_auth", onAuthEvent],
@@ -1114,6 +1119,8 @@ type PttPhase = "idle" | "listening" | "dictating" | "typed" | "transcribing" | 
 let ptt: PttPhase = "idle";
 let pttQuestion = "";
 let pttError = "";
+let pttOffer = "";  // job 988: an offer shown under the answer (start fresh / switch to Offline), A = yes
+let offerTimer: any = 0;
 /** job 979: the Deck change in progress ("Doing: …"); stays on the caption after its announce until the next one. */
 let pttStep = "";
 let pttFrom = 0; // history length when the question was sent; the answer is what comes after
@@ -1161,8 +1168,11 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
     pttSet("thinking");
   } else if (ev.phase === "offer_fresh") {
     // job 973: after an error, refusal, loop or hang the caption offers a clean chat; A = yes (backend listens)
-    pttError = ev.text || "Start fresh? Press A";
-    pttSet("offer", 10000);
+    pttOffer = ev.text || "Start fresh? Press A";
+    clearTimeout(offerTimer);
+    offerTimer = setTimeout(() => ((pttOffer = ""), notify()), 10000);
+    if (ptt === "answer" || ptt === "thinking") notify();
+    else (pttError = pttOffer), (pttOffer = ""), pttSet("offer", 10000);
   } else if (ev.phase === "fresh") {
     getState().then((st) => (applyState(st), (streaming = ""), (asks = []), notify()));
     pttError = ev.text || "Fresh chat.";
@@ -1236,18 +1246,19 @@ function OverGame() {
 /** job 986: who is answering, on the top bubble (wireframe OK'd by Ryan 2026-12-04 5:00 PM). */
 function ModeChip() {
   const box = brain === "box";
+  const label = box ? "Studio" : brain === "offline" ? "Offline on the Deck" : "Claude on the Deck";
   return (
     <span style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", fontWeight: 600,
       padding: "2px 9px", borderRadius: v("r-pill"), background: v("surface2"), color: v("text") }}>
       <span style={{ width: "6px", height: "6px", borderRadius: "3px", background: box ? LIME : v("accent") }} />
-      {box ? "Studio" : "On the Deck"}
+      {label}
     </span>
   );
 }
 
 /** job 986: the Local | Box switch, first row of the panel: one press of A, or one tap. */
 function BrainSwitch() {
-  const seg = (id: "local" | "box", label: string, sub: string) => {
+  const seg = (id: Brain, label: string, sub: string) => {
     const on = brain === id;
     return (
       <DialogButton className="cd-btn" onClick={() => chooseBrain(id)} aria-pressed={on}
@@ -1261,8 +1272,9 @@ function BrainSwitch() {
   };
   return (
     <Focusable flow-children="horizontal" style={{ display: "flex", gap: "4px", padding: "4px", borderRadius: v("r"), background: v("sunken"), border: `1px solid ${v("line")}` }}>
-      {seg("local", "Local", "Claude on the Deck")}
+      {seg("local", "Local Claude", "Claude on the Deck")}
       {seg("box", "Box", "Studio chat")}
+      {seg("offline", "Offline", "No internet")}
     </Focusable>
   );
 }
@@ -1352,6 +1364,12 @@ function Caption() {
           {short && (
             <div style={{ color: v("text"), fontSize: "16px", lineHeight: 1.45 }}>
               <Markdown text={short} accent={v("accent")} focusable={false} />
+            </div>
+          )}
+          {pttOffer && ptt !== "offer" && (
+            <div style={{ color: v("accent"), fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
+              <Icon name="pencil" size={16} />
+              {pttOffer}
             </div>
           )}
         </div>
@@ -1731,7 +1749,7 @@ function Panel() {
         <Stack gap={14} style={{ padding: "4px 0 8px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
             <Spark size={20} busy={running} />
-            <span style={{ fontFamily: v("display"), fontSize: "20px", fontWeight: brain === "box" ? 800 : 500, flex: 1 }}>{brain === "box" ? "Studio" : "Claude"}</span>
+            <span style={{ fontFamily: v("display"), fontSize: "20px", fontWeight: brain === "box" ? 800 : 500, flex: 1 }}>{BRAIN_NAME[brain]}</span>
             <span style={{ fontSize: "12px", color: v("dim"), display: "flex", alignItems: "center", gap: "6px" }}>
               <span style={{ width: "7px", height: "7px", borderRadius: "4px", background: dot }} />
               {status}
@@ -1852,9 +1870,9 @@ function Panel() {
         <PanelSectionRow>
           <ToggleField
             label="Studio context"
-            description={brain === "box" ? "Box mode already shares the Studio chat." : "Before it answers, read what you and Studio chat have been doing (from the box, read only)."}
+            description={brain === "box" ? "Box mode already shares the Studio chat." : brain === "offline" ? "Offline uses the last summary it read while online." : "Before it answers, read what you and Studio chat have been doing (from the box, read only)."}
             checked={brain === "box" || boxContext}
-            disabled={brain === "box"}
+            disabled={brain !== "local"}
             onChange={(on) => {
               boxContext = on;
               notify();
@@ -1931,7 +1949,7 @@ function Panel() {
         <PanelSectionRow>
           <DropdownItem
             label="Theme"
-            description={brain === "box" ? "Box mode wears Studio's look; this is Local's." : undefined}
+            description={brain === "box" ? "Box mode wears Studio's look; this is Local's." : brain === "offline" ? "Offline has its own look; this is Local's." : undefined}
             rgOptions={THEMES.map((t) => ({ data: t.id, label: `${t.name} · ${t.tag}` }))}
             selectedOption={theme}
             onChange={(o) => chooseTheme(o.data)}

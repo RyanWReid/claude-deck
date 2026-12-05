@@ -1,6 +1,6 @@
 /** Themes are sets of CSS variables applied to each plugin root, so switching is instant. */
 
-export type ThemeId = "claude" | "midnight" | "tokyo" | "minecraft" | "steamos" | "studio";
+export type ThemeId = "claude" | "midnight" | "tokyo" | "minecraft" | "steamos" | "studio" | "offline";
 
 export interface Theme {
   id: ThemeId;
@@ -85,7 +85,20 @@ export const STUDIO: Theme = {
 };
 export const LIME = "#c8ff2e";
 
-export const themeById = (id: string) => (id === "studio" ? STUDIO : THEMES.find((t) => t.id === id) ?? THEMES[0]);
+/** job 988 (Ryan 2026-12-04 5:26 PM): Offline mode = the small model on the Deck. Neutral dark (no blue or warm tint) with
+ * one teal accent, so it never reads as Claude (orange) or Studio (blue + lime). System fonts: no web fonts offline.
+ * Teal #2dd4bf on #121212 = 10.4:1; dim #a8a8a8 = 8.1:1. */
+export const OFFLINE: Theme = {
+  id: "offline", name: "Offline", tag: "On-device",
+  bg: "#121212", surface: "#1c1c1c", surface2: "#272727", sunken: "#171717",
+  text: "#f4f4f4", body: "#e2e2e2", dim: "#a8a8a8", faint: "#7c7c7c",
+  accent: "#2dd4bf", onAccent: "#0b0b0b", ok: "#2dd4bf", warn: "#ffb547", err: "#ff6b6b",
+  line: "rgba(255,255,255,0.11)", radius: 10,
+  font: PLEX, display: PLEX, mono: MONO,
+};
+
+export const themeById = (id: string) =>
+  id === "studio" ? STUDIO : id === "offline" ? OFFLINE : THEMES.find((t) => t.id === id) ?? THEMES[0];
 
 /** CSS variables for a plugin root element. */
 export function themeVars(t: Theme): Record<string, string> {
