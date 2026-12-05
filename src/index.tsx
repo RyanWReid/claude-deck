@@ -7,6 +7,7 @@ import {
   toaster,
 } from "@decky/api";
 import { installOwnTab, ownTabSupported, ownTabWanted, setOwnTabWanted } from "./owntab";
+import { answerSince, repliesSince } from "./pttanswer";
 import {
   DialogButton,
   DropdownItem,
@@ -1138,7 +1139,6 @@ let pttOffer = "";  // job 988: an offer shown under the answer (start fresh / s
 let offerTimer: any = 0;
 /** job 979: the Deck change in progress ("Doing: …"); stays on the caption after its announce until the next one. */
 let pttStep = "";
-let pttFrom = 0; // history length when the question was sent; the answer is what comes after
 let pttHide: ReturnType<typeof setTimeout> | null = null;
 /** job 986: seconds since the question went out, shown like Studio's loader ("Running… 13 s" / "<step> 31 s"). */
 let pttT0 = 0;
@@ -1203,7 +1203,6 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
     pttQuestion = ev.text;
     pttStep = "";
     pttT0 = Date.now();
-    pttFrom = history.length;
     pttSet("thinking");
     const inGame = !!Router.MainRunningApp;
     send(ev.text, deckContext(), inGame ? ev.shot ?? null : null, true);
@@ -1212,11 +1211,8 @@ function onPtt(ev: { phase: string; text?: string; shot?: string | null; ms?: nu
 
 /** The reply to the hold-to-talk question so far. */
 function pttAnswer(): string {
-  const said = history
-    .slice(pttFrom)
-    .filter((e) => e.kind === "assistant" || e.kind === "error") // v2: a failure shows on the caption, not only in the chat
-    .map((e) => e.text)
-    .join("\n\n");
+  // job 990: by time, not by index (the backend trims history to 400, so slice(<length at ask>) came back empty)
+  const said = answerSince(history, pttT0); // v2: a failure shows on the caption, not only in the chat
   return running && streaming ? `${said ? said + "\n\n" : ""}${streaming}` : said;
 }
 
@@ -1224,7 +1220,7 @@ function pttAnswer(): string {
 // read (or spoken).
 function pttTick() {
   if (ptt === "thinking" && (streaming || pttAnswer())) pttSet("answer");
-  if ((ptt === "thinking" || ptt === "answer") && !running && history.length > pttFrom + 1) {
+  if ((ptt === "thinking" || ptt === "answer") && !running && repliesSince(history, pttT0).length > 0) {
     if (ptt === "thinking") ptt = "answer";
     if (speaking) {
       if (pttHide) clearTimeout(pttHide);
